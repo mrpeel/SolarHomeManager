@@ -213,6 +213,9 @@ def load_config():
         "FAN_HOT_SUPPRESS_OUTDOOR_C": 26.0,
         "FAN_SUPPRESS_OUTDOOR_DELTA_C": 1.0,
         "HOT_DAY_COOL_TRIGGER_OFFSET_C": 1.0,
+        "FOCUSED_COOL_SPREAD_C": 2.5,
+        "FOCUSED_COOL_TARGET_DROP_C": 1.0,
+        "FOCUSED_COOL_MIN_ZONES": 2,
         "WARM_SUNNY_PRECOOL_FORECAST_C": 27.0,
         "WARM_SUNNY_PRECOOL_OUTDOOR_C": 25.0,
         "WARM_SUNNY_PRECOOL_TARGET_C": 22.0,
@@ -1754,6 +1757,63 @@ def tier1_blocks_banking(tier1_active: bool, hvac_plan: Dict) -> bool:
     return bool(tier1_active) and hvac_plan.get("tier") != "TIER1_FAN_CIRCULATE"
 
 
+def get_zone_spread(live_zones: Dict[str, Dict]) -> Tuple[Optional[int], Optional[float], Optional[float], float]:
+    """Returns (hot_idx, max_temp, min_temp, spread) across zones with readings."""
+    temps = []
+    for z_key, z_live in live_zones.items():
+        try:
+            t = z_live.get("temperature_c")
+            if t is None:
+                continue
+            temps.append((int(z_key), float(t)))
+        except (TypeError, ValueError):
+            continue
+    if not temps:
+        return None, None, None, 0.0
+    hot_idx, max_t = max(temps, key=lambda x: x[1])
+    min_t = min(t for _, t in temps)
+    return hot_idx, max_t, min_t, max_t - min_t
+
+
+def format_zone_snapshot(live_zones: Dict[str, Dict], weather_state: Optional[Dict] = None) -> str:
+    """One-line snapshot of every zone temp + damper for log diagnostics."""
+    parts = []
+    for z_key in sorted(live_zones.keys(), key=lambda k: int(k)):
+        z = live_zones.get(z_key, {})
+        name = z.get("name", "Zone_{}".format(z_key))
+        t = z.get("temperature_c")
+        d = z.get("damper_open_pct")
+        pwr = z.get("power", "?")
+        t_s = "{:.1f}C".format(float(t)) if t is not None else "n/a"
+        d_s = "{}%".format(int(d)) if d is not None else "n/a"
+        parts.append("{}={}/{}/{}".format(name, t_s, d_s, pwr))
+    _, max_t, min_t, spread = get_zone_spread(live_zones)
+    spread_s = "spread={:.1f}C".format(spread) if max_t is not None else "spread=n/a"
+    if weather_state is not None and weather_state.get("outdoor_temp_c") is not None:
+        try:
+            spread_s += " outdoor={:.1f}C".format(float(weather_state.get("outdoor_temp_c")))
+        except (TypeError, ValueError):
+            pass
+    return "Zones: {} | {}".format(", ".join(parts), spread_s)
+
+
+def log_zone_snapshot(now: dt, airtouch_state: Dict, weather_state: Optional[Dict], cache: Dict) -> None:
+    """Prints per-tick full-zone temps/dampers; fault-isolated, never breaks HVAC."""
+    try:
+        live_zones = (airtouch_state or {}).get("zones", {})
+        if not live_zones:
+            return
+        print("[{}] [ZONES] {}".format(now, format_zone_snapshot(live_zones, weather_state)))
+        _, max_t, min_t, spread = get_zone_spread(live_zones)
+        cache["hvac_last_spread_c"] = round(float(spread), 1)
+        if max_t is not None:
+            cache["hvac_last_max_temp_c"] = round(float(max_t), 1)
+        if min_t is not None:
+            cache["hvac_last_min_temp_c"] = round(float(min_t), 1)
+    except Exception as e:
+        print("[{}] [ZONES] snapshot failed: {}".format(now, e))
+
+
 def build_zone_plan_for_mode(
     mode: str,
     is_solar_banking: bool,
@@ -1776,6 +1836,27 @@ def build_zone_plan_for_mode(
     heat_setback = float(config.get("UNOCCUPIED_HEAT_SETBACK_C", -1.5))
 
     zone_cmds = []
+
+    # Hyper-localised cooling: if one room runs much hotter than the rest
+    # (e.g. office with door shut + PC heat), drive that zone harder and let
+    # cool rooms close via ITC instead of spreading capacity evenly.
+    focused_hot = set()
+    try:
+        _spread_need = float(config.get("FOCUSED_COOL_SPREAD_C", 2.5))
+    except (TypeError, ValueError):
+        _spread_need = 2.5
+    if mode == "COOL" and not is_solar_banking and _spread_need > 0:
+        try:
+            _hot_idx, _max_t, _min_t, _spread = get_zone_spread(live_zones)
+            if _hot_idx is not None and _spread >= _spread_need:
+                for _zk, _zl in live_zones.items():
+                    try:
+                        if _zl.get("temperature_c") is not None and float(_zl["temperature_c"]) >= float(_max_t) - 0.5:
+                            focused_hot.add(int(_zk))
+                    except (TypeError, ValueError):
+                        continue
+        except Exception:
+            focused_hot = set()
 
     for z_key, z_meta in sorted(zones_cfg.items(), key=lambda x: int(x[0])):
         z_idx = int(z_key)
@@ -1800,9 +1881,16 @@ def build_zone_plan_for_mode(
             should_condition_full = occupied or priority >= 0.9
             if mode == "COOL":
                 base_target = float(z_meta.get("comfort_cool_c", band["cool_target_c"]))
-                target_temp = (
-                    base_target if should_condition_full else (base_target + cool_setback)
-                )
+                if z_idx in focused_hot and (occupied or currently_on):
+                    try:
+                        _drop = float(config.get("FOCUSED_COOL_TARGET_DROP_C", 1.0))
+                    except (TypeError, ValueError):
+                        _drop = 1.0
+                    target_temp = round(base_target - _drop, 1)
+                else:
+                    target_temp = (
+                        base_target if should_condition_full else (base_target + cool_setback)
+                    )
             else:
                 base_target = float(z_meta.get("comfort_heat_c", band["heat_target_c"]))
                 target_temp = (
@@ -1852,6 +1940,40 @@ def build_zone_plan_for_mode(
         zone_cmds[0]["power"] = "ON"
         zone_cmds[0]["control_mode"] = "TEMPERATURE"
         zone_cmds[0]["setpoint_c"] = band["cool_target_c"]
+
+    # Spill protection for focused runs: keep a second damper path open so the
+    # indoor unit never dead-heads against a single small zone.
+    if focused_hot and mode == "COOL":
+        try:
+            _min_zones = int(config.get("FOCUSED_COOL_MIN_ZONES", 2))
+        except (TypeError, ValueError):
+            _min_zones = 2
+        _on_count = sum(1 for c in zone_cmds if c.get("power") == "ON")
+        if _on_count < _min_zones:
+            # Open the hottest non-focused configured zone at its setback.
+            _cands = []
+            for z_key, z_meta in zones_cfg.items():
+                try:
+                    _zi = int(z_key)
+                except (TypeError, ValueError):
+                    continue
+                if _zi in focused_hot:
+                    continue
+                _zl = live_zones.get(str(_zi), {})
+                try:
+                    _t = float(_zl.get("temperature_c", -99.0))
+                except (TypeError, ValueError):
+                    _t = -99.0
+                _cands.append((_t, _zi))
+            _cands.sort(reverse=True)
+            for _, _zi in _cands:
+                if _on_count >= _min_zones:
+                    break
+                for c in zone_cmds:
+                    if int(c.get("zone_index", -1)) == _zi and c.get("power") != "ON":
+                        c["power"] = "ON"
+                        _on_count += 1
+                        break
 
     return zone_cmds
 
@@ -1945,11 +2067,18 @@ def evaluate_tier1_immediate_comfort(
         )
 
     # Check Cooling Trigger (with hysteresis if already in TIER1_COMFORT_COOL or TIER1_NIGHT_PURGE)
-    needs_cooling = max_temp_c >= cool_trigger or (
+    cooling_triggered = max_temp_c >= cool_trigger
+    needs_cooling = cooling_triggered or (
         active_tier in ("TIER1_COMFORT_COOL", "TIER1_NIGHT_PURGE")
         and max_temp_c > (cool_target + 0.3)
     )
     if needs_cooling:
+        _cool_state = (
+            f"{max_zone_name}={max_temp_c:.1f}°C >= {cool_trigger:.1f}°C"
+            if cooling_triggered
+            else f"{max_zone_name}={max_temp_c:.1f}°C holding COOL "
+            f"(trigger {cool_trigger:.1f}°C, release {(cool_target + 0.3):.1f}°C)"
+        )
         outdoor_c = weather_state.get("outdoor_temp_c") if weather_state else None
         purge_delta = float(config.get("NIGHT_PURGE_DELTA_C", 2.0))
         purge_min_outdoor = float(config.get("NIGHT_PURGE_MIN_OUTDOOR_C", 15.0))
@@ -2041,6 +2170,17 @@ def evaluate_tier1_immediate_comfort(
                     }
             if purge_breaker_note:
                 zone_cmds = build_zone_plan_for_mode("COOL", False, now, live_zones, config)
+                try:
+                    _f_hot, _f_max, _f_min, _f_spread = get_zone_spread(live_zones)
+                    _f_need = float(config.get("FOCUSED_COOL_SPREAD_C", 2.5))
+                    _f_note = ""
+                    if _f_hot is not None and _f_spread >= _f_need:
+                        _f_name = live_zones.get(str(_f_hot), {}).get("name", "Zone_{}".format(_f_hot))
+                        _f_drop = float(config.get("FOCUSED_COOL_TARGET_DROP_C", 1.0))
+                        _f_note = " [focused: {}={:.1f}C vs min {:.1f}C spread {:.1f}C -> {} target {:.1f}C]".format(
+                            _f_name, float(_f_max), float(_f_min), float(_f_spread), _f_name, float(cool_target) - float(_f_drop))
+                except Exception:
+                    _f_note = ""
                 return True, {
                     "tier": "TIER1_COMFORT_COOL",
                     "power": "ON",
@@ -2051,8 +2191,8 @@ def evaluate_tier1_immediate_comfort(
                     "draws_compressor_power": True,
                     "reason": (
                         f"Immediate cooling needed ({band['period']} band {heat_trigger:.0f}-{cool_trigger:.0f}°C{_cool_trigger_note}): "
-                        f"{max_zone_name}={max_temp_c:.1f}°C >= {cool_trigger:.1f}°C -> Target {cool_target:.1f}°C "
-                        f"[{purge_breaker_note}]"
+                        f"{_cool_state} -> Target {cool_target:.1f}°C "
+                        f"[{purge_breaker_note}]{_f_note}"
                     ),
                 }
 
@@ -2061,6 +2201,17 @@ def evaluate_tier1_immediate_comfort(
         cache["hvac_purge_attempt_start"] = None
         cache["hvac_purge_attempt_start_temp_c"] = None
         zone_cmds = build_zone_plan_for_mode("COOL", False, now, live_zones, config)
+        try:
+            _f_hot, _f_max, _f_min, _f_spread = get_zone_spread(live_zones)
+            _f_need = float(config.get("FOCUSED_COOL_SPREAD_C", 2.5))
+            _f_note = ""
+            if _f_hot is not None and _f_spread >= _f_need:
+                _f_name = live_zones.get(str(_f_hot), {}).get("name", "Zone_{}".format(_f_hot))
+                _f_drop = float(config.get("FOCUSED_COOL_TARGET_DROP_C", 1.0))
+                _f_note = " [focused: {}={:.1f}C vs min {:.1f}C spread {:.1f}C -> {} target {:.1f}C]".format(
+                    _f_name, float(_f_max), float(_f_min), float(_f_spread), _f_name, float(cool_target) - float(_f_drop))
+        except Exception:
+            _f_note = ""
         return True, {
             "tier": "TIER1_COMFORT_COOL",
             "power": "ON",
@@ -2071,7 +2222,7 @@ def evaluate_tier1_immediate_comfort(
             "draws_compressor_power": True,
             "reason": (
                 f"Immediate cooling needed ({band['period']} band {heat_trigger:.0f}-{cool_trigger:.0f}°C{_cool_trigger_note}): "
-                f"{max_zone_name}={max_temp_c:.1f}°C >= {cool_trigger:.1f}°C -> Target {cool_target:.1f}°C"
+                f"{_cool_state} -> Target {cool_target:.1f}°C{_f_note}"
             ),
         }
 
@@ -2159,10 +2310,17 @@ def evaluate_tier1_immediate_comfort(
         }
 
     # Check Heating Trigger (with hysteresis if already in TIER1_COMFORT_HEAT)
-    needs_heating = min_temp_c <= heat_trigger or (
+    heating_triggered = min_temp_c <= heat_trigger
+    needs_heating = heating_triggered or (
         active_tier == "TIER1_COMFORT_HEAT" and min_temp_c < (heat_target - 0.3)
     )
     if needs_heating:
+        _heat_state = (
+            f"{min_zone_name}={min_temp_c:.1f}°C <= {heat_trigger:.1f}°C"
+            if heating_triggered
+            else f"{min_zone_name}={min_temp_c:.1f}°C holding HEAT "
+            f"(trigger {heat_trigger:.1f}°C, release {(heat_target - 0.3):.1f}°C)"
+        )
         # Forecast gate: never burn compressor energy heating on mornings
         # ahead of hot days; the sun warms the house for free within hours.
         try:
@@ -2200,7 +2358,7 @@ def evaluate_tier1_immediate_comfort(
             "draws_compressor_power": True,
             "reason": (
                 f"Immediate heating needed ({band['period']} band {heat_trigger:.0f}-{cool_trigger:.0f}°C): "
-                f"{min_zone_name}={min_temp_c:.1f}°C <= {heat_trigger:.1f}°C -> Target {heat_target:.1f}°C"
+                f"{_heat_state} -> Target {heat_target:.1f}°C"
             ),
         }
 
@@ -2603,11 +2761,16 @@ def run_solar_loop(
     excess_watts = get_excess_solar(config, mock_power=mock_power)
     if excess_watts is None:
         # Even if Fronius is unreachable, Tier 1 comfort still executes in Stage 3/4
-        if flags["eval_climate"] and airtouch_state is not None and tier1_active:
+        # (including IDLE/fan decisions so hvac_active_tier, shadow plan and logs
+        # stay continuous). Tier 3/EV need solar, so they are skipped this tick.
+        if flags["eval_climate"] and airtouch_state is not None:
             _finalize_hvac_execution(
                 now, airtouch_state, hvac_plan, manual_override_active, cache, config, flags
             )
             write_cache(cache)
+        else:
+            print(f"[{now}] Fronius unreachable and no climate evaluation (Stage 1/2). Skipping tick.")
+        print(f"[{now}] Fronius telemetry unavailable. EV/Tier 3 banking skipped this tick.")
         return
 
     # Reclaim active EV charging draw
@@ -2657,7 +2820,9 @@ def run_solar_loop(
         f"[{now}] Rolling History: {len(valid_history)} readings over last {config.get('HISTORY_WINDOW_MINUTES', 15)} mins. Median = {median_excess:.2f} W. (Readings: {[round(w, 1) for w in watts_list]})"
     )
 
-    # Same-tick deduction if Tier 1 Comfort is newly turning the AC compressor ON right now
+    # Same-tick deduction if Tier 1 Comfort is newly turning the AC compressor ON right now.
+    # Covers both OFF->ON power starts and FAN->COOL/HEAT mode starts where power
+    # stays ON but the compressor engages (the 13:35/17:45 overlap case).
     hvac_est_watts = float(config.get("HVAC_ESTIMATED_WATTS", 2000))
     tier1_new_startup_deduction = 0.0
     if (
@@ -2665,7 +2830,7 @@ def run_solar_loop(
         and tier1_active
         and hvac_plan.get("draws_compressor_power")
         and airtouch_state is not None
-        and airtouch_state.get("ac", {}).get("power") != "ON"
+        and not compressor_is_running(airtouch_state.get("ac", {}))
     ):
         tier1_new_startup_deduction = hvac_est_watts
 
@@ -2713,6 +2878,32 @@ def run_solar_loop(
                 if cache.get("vehicle_state"):
                     cache["vehicle_state"]["charging_state"] = "Disconnected"
                 cache["last_command_time"] = now.isoformat()
+            # Retro-correct the tick just appended: Raw already reflects zero car
+            # draw, so the EV reclaim above double-counts (e.g. 4723+4560=9283W)
+            # and pollutes the rolling median for 3 ticks. Rewrite it raw-only.
+            if actual_charging_watts > 0:
+                try:
+                    _hist = cache.get("solar_history", [])
+                    if _hist:
+                        _hist[-1]["watts"] = float(
+                            excess_watts + active_tier3_hvac_watts
+                        )
+                        _watts = [float(i["watts"]) for i in _hist]
+                        median_excess = calculate_median(_watts)
+                        pool_after_tier1 = (
+                            max(
+                                0.0,
+                                median_excess - tier1_new_startup_deduction,
+                            )
+                            if flags["control_climate"]
+                            else median_excess
+                        )
+                        print(
+                            f"[{now}] Solar history corrected for disconnect "
+                            f"(raw {excess_watts:.1f} W, median now {median_excess:.1f} W)."
+                        )
+                except Exception:
+                    pass
 
             # Since car is unplugged, full solar pool is available for Tier 3 HVAC banking!
             if flags["eval_climate"] and airtouch_state is not None:
@@ -3095,6 +3286,7 @@ def _finalize_hvac_execution(
     Applies compressor short-cycle guards, logs Shadow Decisions in Stage 3,
     or dispatches live AirTouch 5 binary commands in Stage 4.
     """
+    log_zone_snapshot(now, airtouch_state, cache.get("weather_state"), cache)
     if manual_override_active:
         cache["hvac_active_tier"] = "MANUAL_OVERRIDE"
         cache["shadow_hvac_plan"] = {

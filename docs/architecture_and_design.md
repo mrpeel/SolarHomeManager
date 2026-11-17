@@ -151,6 +151,7 @@ the compressor — not the fan — handles the load on peak solar.
 | `HOT_DAY_COOL_TRIGGER_OFFSET_C` | `1.0°C` | Warm/sunny pull-back applied to the Tier 1 cooling trigger when forecast $\ge 27^\circ\text{C}$ and outdoor $\ge 25^\circ\text{C}$ (day `24→23°C`). |
 | `WARM_SUNNY_PRECOOL_FORECAST_C` / `WARM_SUNNY_PRECOOL_OUTDOOR_C` / `WARM_SUNNY_PRECOOL_TARGET_C` | `27.0°C` / `25.0°C` / `22.0°C` | Early Tier 3 solar pre-cool gate/target for warm/sunny days below the deep `30.0°C → 21.0°C` gate. Same `2000 W` solar requirement. |
 | `PRECOOL_FORECAST_MAX_C` / `TARGET_C` | `30.0°C` / `21.0°C` | BOM forecast high gate and target temperature for Tier 3 Solar Pre-Cooling. |
+| `FOCUSED_COOL_SPREAD_C` / `TARGET_DROP_C` / `MIN_ZONES` | `2.5°C` / `1.0°C` / `2` | Hyper-localised cooling: when max−min zone spread ≥ spread, hottest zone(s) get target − drop (e.g. `22→21°C`) while cool rooms hold setback and ITC closes dampers; keeps ≥ min zones open for spill protection. |
 | `TIER3_PRECOOL_OUTDOOR_C` | `29.0°C` | Current-outdoor gate for deep Tier 3 pre-cooling: a 31°C afternoon banks to `21.0°C` even when the forecast is below `30.0°C`. |
 | `TIER3_PRECOOL_HOLD_DROP_C` | `0.5°C` | Latch for an active pre-cool run: holds until rooms fall to target − this (not target + `0.2°C`), so free solar keeps banking instead of stopping at the comfort line. |
 | `PREHEAT_FORECAST_MAX_C` / `MIN_C` / `TARGET_C` | `16.0°C` / `8.0°C` / `22.0°C` | BOM forecast gates and target temperature for Tier 3 Solar Pre-Heating. |
