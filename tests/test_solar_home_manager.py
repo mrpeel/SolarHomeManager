@@ -1227,5 +1227,257 @@ class TestProgressiveRolloutAnd4TierPriority(unittest.TestCase):
         self.assertEqual(plan["tier"], "IDLE")
 
 
+class TestDryModeDehumidify(unittest.TestCase):
+    def setUp(self):
+        self.original_cache_path = solar_home_manager.CACHE_PATH
+        solar_home_manager.CACHE_PATH = os.path.join(TEST_DIR, "temp_dry_cache.json")
+        if os.path.exists(solar_home_manager.CACHE_PATH):
+            os.remove(solar_home_manager.CACHE_PATH)
+        self.config = {
+            "DAYTIME_HOURS": [7, 22],
+            "DAY_COMFORT_MIN_C": 18.0,
+            "DAY_COMFORT_MAX_C": 24.0,
+            "DAY_COOL_TARGET_C": 22.0,
+            "DAY_HEAT_TARGET_C": 20.0,
+            "NIGHT_COMFORT_MIN_C": 16.0,
+            "NIGHT_COMFORT_MAX_C": 23.0,
+            "NIGHT_COOL_TARGET_C": 21.0,
+            "NIGHT_HEAT_TARGET_C": 18.0,
+            "UNOCCUPIED_COOL_SETBACK_C": 1.5,
+            "UNOCCUPIED_HEAT_SETBACK_C": -1.5,
+            "HEAT_SUPPRESS_FORECAST_MAX_C": 26.0,
+            "COOLING_SEASON_START_MD": [10, 15],
+            "COOLING_SEASON_END_MD": [4, 15],
+            "COOLING_SEASON_HEAT_SUPPRESS_MAX_C": 21.0,
+            "NIGHT_PURGE_DELTA_C": 2.0,
+            "NIGHT_PURGE_MIN_OUTDOOR_C": 15.0,
+            "NIGHT_PURGE_PROVE_MINUTES": 20.0,
+            "NIGHT_PURGE_REQUIRED_DROP_C": 0.3,
+            "NIGHT_PURGE_COOLDOWN_MINUTES": 60.0,
+            "FAN_LOW_TEMP_C": 21.0,
+            "FAN_MED_TEMP_C": 22.0,
+            "FAN_HIGH_TEMP_C": 23.0,
+            "FAN_OFF_DIFFERENTIAL_C": 0.5,
+            "FAN_HOT_SUPPRESS_OUTDOOR_C": 26.0,
+            "FAN_SUPPRESS_OUTDOOR_DELTA_C": 1.0,
+            "HOT_DAY_COOL_TRIGGER_OFFSET_C": 1.0,
+            "FOCUSED_COOL_SPREAD_C": 2.5,
+            "FOCUSED_COOL_TARGET_DROP_C": 1.0,
+            "FOCUSED_COOL_MIN_ZONES": 2,
+            "WARM_SUNNY_PRECOOL_FORECAST_C": 27.0,
+            "WARM_SUNNY_PRECOOL_OUTDOOR_C": 25.0,
+            "WARM_SUNNY_PRECOOL_TARGET_C": 22.0,
+            "DRY_ENABLED": True,
+            "DRY_OUTDOOR_RH_PCT": 70.0,
+            "DRY_DEWPOINT_C": 16.0,
+            "DRY_INDOOR_MIN_C": 21.0,
+            "DRY_OUTDOOR_MIN_C": 15.0,
+            "DRY_OUTDOOR_MAX_C": 26.0,
+            "DRY_OVER_TRIGGER_C": 1.5,
+            "DRY_SUPPRESS_FORECAST_MAX_C": 30.0,
+            "ZONES": make_default_zones_config(),
+        }
+
+    def tearDown(self):
+        if os.path.exists(solar_home_manager.CACHE_PATH):
+            os.remove(solar_home_manager.CACHE_PATH)
+        solar_home_manager.CACHE_PATH = self.original_cache_path
+
+    def test_humid_mild_day_runs_dry_instead_of_fan(self):
+        """22.5C indoor + 21C/77% outdoor (yesterday's pattern) -> DRY, not FAN."""
+        tz = ZoneInfo("Australia/Sydney")
+        midday = dt(2026, 11, 19, 14, 0, 0, tzinfo=tz)
+        at_state = make_mock_airtouch_state(ac_power="OFF", living_temp=22.5)
+        wx_state = {
+            "outdoor_temp_c": 21.3,
+            "humidity_pct": 77,
+            "dew_point_c": 17.2,
+            "forecast_max_c": 27.0,
+            "forecast_min_c": 19.0,
+        }
+        cache = solar_home_manager.read_cache()
+        needed, plan = solar_home_manager.evaluate_tier1_immediate_comfort(
+            midday, at_state, wx_state, cache, self.config
+        )
+        self.assertTrue(needed)
+        self.assertEqual(plan["tier"], "TIER1_DEHUMIDIFY")
+        self.assertEqual(plan["mode"], "DRY")
+        self.assertEqual(plan["setpoint_c"], 22.0)
+        self.assertTrue(plan["draws_compressor_power"])
+
+    def test_slightly_over_trigger_humid_runs_dry_instead_of_cool(self):
+        """24.2C indoor (purge-ineligible delta) + humid -> DRY, not COOL."""
+        tz = ZoneInfo("Australia/Sydney")
+        midday = dt(2026, 11, 19, 14, 0, 0, tzinfo=tz)
+        at_state = make_mock_airtouch_state(ac_power="OFF", living_temp=24.2)
+        wx_state = {
+            "outdoor_temp_c": 23.0,
+            "humidity_pct": 78,
+            "dew_point_c": 17.5,
+            "forecast_max_c": 27.0,
+            "forecast_min_c": 19.0,
+        }
+        cache = solar_home_manager.read_cache()
+        needed, plan = solar_home_manager.evaluate_tier1_immediate_comfort(
+            midday, at_state, wx_state, cache, self.config
+        )
+        self.assertTrue(needed)
+        self.assertEqual(plan["tier"], "TIER1_DEHUMIDIFY")
+        self.assertEqual(plan["mode"], "DRY")
+
+    def test_well_over_trigger_stays_cool(self):
+        """26C indoor humid -> sensible load dominates, COOL wins over DRY."""
+        tz = ZoneInfo("Australia/Sydney")
+        midday = dt(2026, 11, 19, 14, 0, 0, tzinfo=tz)
+        at_state = make_mock_airtouch_state(ac_power="OFF", living_temp=26.0)
+        wx_state = {
+            "outdoor_temp_c": 24.0,
+            "humidity_pct": 75,
+            "dew_point_c": 17.0,
+            "forecast_max_c": 27.0,
+            "forecast_min_c": 19.0,
+        }
+        cache = solar_home_manager.read_cache()
+        needed, plan = solar_home_manager.evaluate_tier1_immediate_comfort(
+            midday, at_state, wx_state, cache, self.config
+        )
+        self.assertTrue(needed)
+        self.assertEqual(plan["tier"], "TIER1_COMFORT_COOL")
+        self.assertEqual(plan["mode"], "COOL")
+
+    def test_dry_air_stays_fan(self):
+        """22.5C indoor + 50% RH -> FAN as before, no DRY."""
+        tz = ZoneInfo("Australia/Sydney")
+        midday = dt(2026, 10, 21, 14, 0, 0, tzinfo=tz)
+        at_state = make_mock_airtouch_state(ac_power="OFF", living_temp=22.5)
+        wx_state = {
+            "outdoor_temp_c": 20.0,
+            "humidity_pct": 50,
+            "dew_point_c": 9.0,
+            "forecast_max_c": 22.0,
+            "forecast_min_c": 14.0,
+        }
+        cache = solar_home_manager.read_cache()
+        needed, plan = solar_home_manager.evaluate_tier1_immediate_comfort(
+            midday, at_state, wx_state, cache, self.config
+        )
+        self.assertTrue(needed)
+        self.assertEqual(plan["tier"], "TIER1_FAN_CIRCULATE")
+        self.assertEqual(plan["mode"], "FAN")
+
+    def test_cold_room_heats_not_dries(self):
+        """17C indoor humid -> HEAT wins, DRY must not cool a cold room."""
+        tz = ZoneInfo("Australia/Sydney")
+        morning = dt(2026, 11, 10, 8, 15, 0, tzinfo=tz)
+        at_state = make_mock_airtouch_state(ac_power="OFF", living_temp=17.0)
+        wx_state = {
+            "outdoor_temp_c": 15.0,
+            "humidity_pct": 80,
+            "dew_point_c": 11.0,
+            "forecast_max_c": 20.0,
+            "forecast_min_c": 12.0,
+        }
+        cache = solar_home_manager.read_cache()
+        needed, plan = solar_home_manager.evaluate_tier1_immediate_comfort(
+            morning, at_state, wx_state, cache, self.config
+        )
+        self.assertTrue(needed)
+        self.assertEqual(plan["tier"], "TIER1_COMFORT_HEAT")
+
+    def test_missing_humidity_falls_back_to_fan(self):
+        """No humidity/dew in weather_state -> legacy FAN behavior (fail-safe)."""
+        tz = ZoneInfo("Australia/Sydney")
+        midday = dt(2026, 10, 21, 14, 0, 0, tzinfo=tz)
+        at_state = make_mock_airtouch_state(ac_power="OFF", living_temp=22.5)
+        wx_state = {
+            "outdoor_temp_c": 20.0,
+            "forecast_max_c": 22.0,
+            "forecast_min_c": 14.0,
+        }
+        cache = solar_home_manager.read_cache()
+        needed, plan = solar_home_manager.evaluate_tier1_immediate_comfort(
+            midday, at_state, wx_state, cache, self.config
+        )
+        self.assertTrue(needed)
+        self.assertEqual(plan["tier"], "TIER1_FAN_CIRCULATE")
+
+    def test_dry_disabled_flag_restores_legacy(self):
+        """DRY_ENABLED=false -> humid mild day returns FAN/IDLE, never DRY."""
+        tz = ZoneInfo("Australia/Sydney")
+        midday = dt(2026, 10, 21, 14, 0, 0, tzinfo=tz)
+        at_state = make_mock_airtouch_state(ac_power="OFF", living_temp=22.5)
+        wx_state = {
+            "outdoor_temp_c": 20.0,
+            "humidity_pct": 80,
+            "dew_point_c": 17.0,
+            "forecast_max_c": 24.0,
+            "forecast_min_c": 15.0,
+        }
+        cfg = dict(self.config)
+        cfg["DRY_ENABLED"] = False
+        cache = solar_home_manager.read_cache()
+        needed, plan = solar_home_manager.evaluate_tier1_immediate_comfort(
+            midday, at_state, wx_state, cache, cfg
+        )
+        self.assertNotEqual(plan.get("tier"), "TIER1_DEHUMIDIFY")
+        self.assertNotEqual(plan.get("mode"), "DRY")
+
+    def test_dry_holds_then_releases(self):
+        """Active DRY at 21.2C holds; at 20.4C it releases to IDLE."""
+        tz = ZoneInfo("Australia/Sydney")
+        midday = dt(2026, 11, 19, 14, 0, 0, tzinfo=tz)
+        wx_state = {
+            "outdoor_temp_c": 23.0,
+            "humidity_pct": 78,
+            "dew_point_c": 17.5,
+            "forecast_max_c": 27.0,
+            "forecast_min_c": 19.0,
+        }
+        cache = solar_home_manager.read_cache()
+        cache["hvac_active_tier"] = "TIER1_DEHUMIDIFY"
+        needed, plan = solar_home_manager.evaluate_tier1_immediate_comfort(
+            midday, make_mock_airtouch_state(ac_power="ON", living_temp=21.2),
+            wx_state, cache, self.config,
+        )
+        self.assertTrue(needed)
+        self.assertEqual(plan["tier"], "TIER1_DEHUMIDIFY")
+
+        cache2 = solar_home_manager.read_cache()
+        cache2["hvac_active_tier"] = "TIER1_DEHUMIDIFY"
+        needed2, plan2 = solar_home_manager.evaluate_tier1_immediate_comfort(
+            midday, make_mock_airtouch_state(ac_power="ON", living_temp=20.4),
+            wx_state, cache2, self.config,
+        )
+        self.assertFalse(needed2)
+        self.assertEqual(plan2["tier"], "IDLE")
+
+    def test_dew_only_gate_triggers_dry(self):
+        """RH missing but dew 17C -> still humid enough for DRY."""
+        tz = ZoneInfo("Australia/Sydney")
+        midday = dt(2026, 11, 19, 14, 0, 0, tzinfo=tz)
+        at_state = make_mock_airtouch_state(ac_power="OFF", living_temp=22.5)
+        wx_state = {
+            "outdoor_temp_c": 22.0,
+            "forecast_max_c": 24.0,
+            "forecast_min_c": 15.0,
+            "dew_point_c": 17.0,
+        }
+        cache = solar_home_manager.read_cache()
+        needed, plan = solar_home_manager.evaluate_tier1_immediate_comfort(
+            midday, at_state, wx_state, cache, self.config
+        )
+        self.assertTrue(needed)
+        self.assertEqual(plan["tier"], "TIER1_DEHUMIDIFY")
+
+    def test_tier1_blocks_banking_counts_dry_as_compressor(self):
+        """DRY blocks Tier 3 banking like COOL; FAN does not."""
+        self.assertTrue(
+            solar_home_manager.tier1_blocks_banking(True, {"tier": "TIER1_DEHUMIDIFY"})
+        )
+        self.assertFalse(
+            solar_home_manager.tier1_blocks_banking(True, {"tier": "TIER1_FAN_CIRCULATE"})
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

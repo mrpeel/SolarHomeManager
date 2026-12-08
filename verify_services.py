@@ -292,7 +292,7 @@ def check_bom_weather(settings: Dict[str, Any], timeout: float = 6.0) -> Dict[st
         url = (
             f"https://api.open-meteo.com/v1/forecast"
             f"?latitude={lat}&longitude={lon}"
-            f"&current=temperature_2m,cloud_cover"
+            f"&current=temperature_2m,relative_humidity_2m,dew_point_2m,cloud_cover"
             f"&daily=temperature_2m_max,temperature_2m_min"
             f"&timezone={urllib.parse.quote(tz_name)}&forecast_days=2"
         )
@@ -316,6 +316,12 @@ def check_bom_weather(settings: Dict[str, Any], timeout: float = 6.0) -> Dict[st
                 }
             )
 
+        def _fnum(v):
+            try:
+                return float(v) if v is not None else None
+            except (TypeError, ValueError):
+                return None
+
         return {
             "status": "OK",
             "provider": "Open-Meteo BOM Fallback",
@@ -323,10 +329,64 @@ def check_bom_weather(settings: Dict[str, Any], timeout: float = 6.0) -> Dict[st
             "coordinates": {"latitude": lat, "longitude": lon},
             "outdoor_temp_c": float(curr.get("temperature_2m", 0.0)),
             "cloud_cover_pct": float(curr.get("cloud_cover", 0.0)),
+            "humidity_pct": _fnum(curr.get("relative_humidity_2m")),
+            "dew_point_c": _fnum(curr.get("dew_point_2m")),
             "today_max_c": forecast_days[0]["max_c"] if forecast_days else None,
             "today_min_c": forecast_days[0]["min_c"] if forecast_days else None,
             "forecast_days": forecast_days,
         }
+
+
+def check_google_home(settings: Dict[str, Any], timeout: float = 4.0) -> Dict[str, Any]:
+    """Read-only probe of configured Google Home / Nest speaker Cast ports (TCP 8009).
+
+    No audio is played. Each IP from GOOGLE_HOME_SPEAKER_IP(S) (.env identity,
+    back-compat config.json) gets a plain TCP connect to the Chromecast port.
+    stdlib only so `verify_services.py` stays dependency-free.
+    """
+    import socket as _socket
+
+    ips: List[str] = []
+    single = str(settings.get("GOOGLE_HOME_SPEAKER_IP", "") or "").strip()
+    if single:
+        ips.append(single)
+    multi = settings.get("GOOGLE_HOME_SPEAKER_IPS", "")
+    if isinstance(multi, str):
+        parts = [p.strip() for p in multi.replace(";", ",").split(",")]
+    elif isinstance(multi, list):
+        parts = [str(p).strip() for p in multi]
+    else:
+        parts = []
+    for p in parts:
+        if p and p not in ips:
+            ips.append(p)
+    raw_env = str(settings.get("GOOGLE_HOME_SPEAKER_IP", "") or "")
+    # load_basic_settings already merges .env, so ips above is authoritative.
+    enabled = str(settings.get("GOOGLE_HOME_ENABLED", "False")).lower() in (
+        "true", "1", "yes", "on",
+    )
+    if not ips:
+        return {
+            "status": "SKIPPED",
+            "enabled": enabled,
+            "reason": "No GOOGLE_HOME_SPEAKER_IP(S) configured in .env",
+            "speakers": [],
+        }
+    speakers = []
+    for ip in ips:
+        try:
+            with _socket.create_connection((ip, 8009), timeout=timeout):
+                speakers.append({"ip": ip, "port": 8009, "reachable": True})
+        except Exception as exc:
+            speakers.append({"ip": ip, "port": 8009, "reachable": False, "error": str(exc)[:160]})
+    ok = any(s.get("reachable") for s in speakers)
+    return {
+        "status": "OK" if ok else "ERROR",
+        "enabled": enabled,
+        "endpoint": "tcp://<speaker>:8009 (Chromecast)",
+        "speakers": speakers,
+        "error": None if ok else "No Google Home speaker reachable on TCP 8009",
+    }
 
 
 def normalize_mac(raw: Any) -> Optional[str]:
@@ -835,6 +895,21 @@ def print_human_report(results: Dict[str, Any]) -> None:
         else:
             print(f"    Status         : ERROR ({pn.get('error')})")
 
+    if "googlehome" in results:
+        gh = results["googlehome"]
+        print("\n[6] GOOGLE HOME BROADCAST (CAST TTS, READ-ONLY PROBE)")
+        if gh.get("status") == "OK":
+            print(f"    Status         : OK (enabled={gh.get('enabled')})")
+            for s in gh.get("speakers", []):
+                print(f"      - {s['ip']}:8009 reachable")
+        elif gh.get("status") == "SKIPPED":
+            print(f"    Status         : SKIPPED ({gh.get('reason')})")
+        else:
+            print(f"    Status         : ERROR ({gh.get('error')})")
+            for s in gh.get("speakers", []):
+                if not s.get("reachable"):
+                    print(f"      - {s['ip']}:8009 unreachable ({s.get('error', '')})")
+
     print("\n" + "=" * 74)
 
 
@@ -857,6 +932,8 @@ def run_diagnostics(
     target_norm = aliases.get(target_norm, target_norm)
     if target_norm in ("presence_net", "presence", "deco", "network", "occupancy"):
         target_norm = "presence_net"
+    if target_norm in ("googlehome", "google_home", "google", "cast", "nest", "speaker"):
+        target_norm = "googlehome"
 
     if summarize_file and target_norm == "presence_net":
         summary = summarize_presence_log(
@@ -880,6 +957,8 @@ def run_diagnostics(
 
     if target_norm == "presence_net":
         checks_to_run = ["presence_net"]
+    elif target_norm == "googlehome":
+        checks_to_run = ["googlehome"]
     else:
         checks_to_run = (
             ["inverter", "charger", "airtouch5", "bom"]
@@ -919,9 +998,13 @@ def run_diagnostics(
                 results["bom"] = check_bom_weather(settings)
             elif name == "presence_net":
                 results["presence_net"] = check_presence_net(settings)
+            elif name == "googlehome":
+                results["googlehome"] = check_google_home(settings)
+                if results[name].get("status") == "SKIPPED":
+                    continue
             else:
                 raise ValueError(f"Unknown service '{name}'")
-            if results[name].get("status") != "OK":
+            if results[name].get("status") not in ("OK", "SKIPPED"):
                 any_failed = True
         except Exception as exc:
             any_failed = True
@@ -952,8 +1035,9 @@ if __name__ == "__main__":
         nargs="?",
         default="all",
         choices=["all", "inverter", "fronius", "charger", "twc", "airtouch5", "airtouch", "bom", "weather",
-                 "presence_net", "presence", "deco", "network", "occupancy"],
-        help="Service to test (default: all; presence_net is opt-in, not included in all)",
+                 "presence_net", "presence", "deco", "network", "occupancy",
+                 "googlehome", "google_home", "google", "cast", "nest", "speaker"],
+        help="Service to test (default: all; presence_net and googlehome are opt-in, not included in all)",
     )
     parser.add_argument(
         "--json",

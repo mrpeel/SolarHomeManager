@@ -63,7 +63,24 @@
   "WARM_SUNNY_PRECOOL_FORECAST_C": 27.0,
   "WARM_SUNNY_PRECOOL_OUTDOOR_C": 25.0,
   "WARM_SUNNY_PRECOOL_TARGET_C": 22.0,
+  "DRY_ENABLED": true,
+  "DRY_OUTDOOR_RH_PCT": 70.0,
+  "DRY_DEWPOINT_C": 16.0,
+  "DRY_INDOOR_MIN_C": 21.0,
+  "DRY_OUTDOOR_MIN_C": 15.0,
+  "DRY_OUTDOOR_MAX_C": 26.0,
+  "DRY_OVER_TRIGGER_C": 1.5,
+  "DRY_SUPPRESS_FORECAST_MAX_C": 30.0,
   "MIN_TOTAL_DAMPER_PCT": 120,
+  "GOOGLE_HOME_ENABLED": false,
+  "GOOGLE_HOME_MIN_GAP_MINUTES": 60.0,
+  "GOOGLE_HOME_QUIET_START": "20:30",
+  "GOOGLE_HOME_QUIET_END": "09:00",
+  "GOOGLE_HOME_LANGUAGE": "en-AU",
+  "GOOGLE_HOME_VOLUME": 0.6,
+  "GOOGLE_HOME_CAST_TIMEOUT_S": 12.0,
+  "GOOGLE_HOME_AC_ON_MESSAGE": "Air conditioning has been turned on. Close all windows",
+  "GOOGLE_HOME_AC_OFF_FAN_MESSAGE": "Air conditioning has been turned off. Open windows",
   "ZONES": {
     "0": {
       "priority": 0.9,
@@ -123,7 +140,8 @@
         9,
         17
       ],
-      "min_damper": 15
+      "min_damper": 15,
+      "fixed_damper_pct": 35
     }
   },
   "ROLLOUT_STAGE": 3,

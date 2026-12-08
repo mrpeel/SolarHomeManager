@@ -178,6 +178,7 @@ def load_config():
         "HVAC_MIN_ON_MINUTES": 15,
         "HVAC_MIN_OFF_MINUTES": 6,
         "HVAC_MANUAL_OVERRIDE_MINUTES": 90,
+        "HVAC_DISPATCH_CONFIRM_MINUTES": 15,
         "WEATHER_REFRESH_MINUTES": 30,
         "DAYTIME_HOURS": [7, 22],
         "DAY_COMFORT_MIN_C": 18.0,
@@ -219,7 +220,24 @@ def load_config():
         "WARM_SUNNY_PRECOOL_FORECAST_C": 27.0,
         "WARM_SUNNY_PRECOOL_OUTDOOR_C": 25.0,
         "WARM_SUNNY_PRECOOL_TARGET_C": 22.0,
+        "DRY_ENABLED": True,
+        "DRY_OUTDOOR_RH_PCT": 70.0,
+        "DRY_DEWPOINT_C": 16.0,
+        "DRY_INDOOR_MIN_C": 21.0,
+        "DRY_OUTDOOR_MIN_C": 15.0,
+        "DRY_OUTDOOR_MAX_C": 26.0,
+        "DRY_OVER_TRIGGER_C": 1.5,
+        "DRY_SUPPRESS_FORECAST_MAX_C": 30.0,
         "MIN_TOTAL_DAMPER_PCT": 120,
+        "GOOGLE_HOME_ENABLED": False,
+        "GOOGLE_HOME_MIN_GAP_MINUTES": 60.0,
+        "GOOGLE_HOME_QUIET_START": "20:30",
+        "GOOGLE_HOME_QUIET_END": "09:00",
+        "GOOGLE_HOME_LANGUAGE": "en-AU",
+        "GOOGLE_HOME_VOLUME": 0.6,
+        "GOOGLE_HOME_CAST_TIMEOUT_S": 12.0,
+        "GOOGLE_HOME_AC_ON_MESSAGE": "Air conditioning has been turned on. Close all windows",
+        "GOOGLE_HOME_AC_OFF_FAN_MESSAGE": "Air conditioning has been turned off. Open windows",
         "ZONES": {
             "0": {
                 "priority": 0.9,
@@ -300,6 +318,7 @@ def load_config():
         "ENABLE_CLIMATE_TELEMETRY",
         "ENABLE_CLIMATE_DECISIONS",
         "ENABLE_CLIMATE_CONTROL",
+        "GOOGLE_HOME_ENABLED",
     ):
         config[bool_key] = _parse_bool(config.get(bool_key, False))
     config["ROLLOUT_STAGE"] = int(config.get("ROLLOUT_STAGE", 1))
@@ -345,6 +364,56 @@ def load_config():
     config["LATITUDE"] = float(os.getenv("LATITUDE", -33.8688))
     config["LONGITUDE"] = float(os.getenv("LONGITUDE", 151.2093))
 
+    # Google Home speaker identity (never committed). Accepts either a single
+    # GOOGLE_HOME_SPEAKER_IP or a comma-separated GOOGLE_HOME_SPEAKER_IPS list.
+    _gh_ips = []
+    _single = os.getenv("GOOGLE_HOME_SPEAKER_IP", "").strip()
+    if _single:
+        _gh_ips.append(_single)
+    _multi = os.getenv("GOOGLE_HOME_SPEAKER_IPS", "").strip()
+    if _multi:
+        for _part in _multi.replace(";", ",").split(","):
+            _part = _part.strip()
+            if _part and _part not in _gh_ips:
+                _gh_ips.append(_part)
+    # Back-compat: an existing config.json may already carry the IP(s).
+    if not _gh_ips:
+        _cfg_single = str(config.get("GOOGLE_HOME_SPEAKER_IP", "") or "").strip()
+        if _cfg_single:
+            _gh_ips.append(_cfg_single)
+        _cfg_multi = config.get("GOOGLE_HOME_SPEAKER_IPS", "")
+        if isinstance(_cfg_multi, list):
+            for _part in _cfg_multi:
+                _p = str(_part).strip()
+                if _p and _p not in _gh_ips:
+                    _gh_ips.append(_p)
+        elif isinstance(_cfg_multi, str) and _cfg_multi.strip():
+            for _part in _cfg_multi.replace(";", ",").split(","):
+                _p = _part.strip()
+                if _p and _p not in _gh_ips:
+                    _gh_ips.append(_p)
+    config["GOOGLE_HOME_SPEAKER_IPS"] = _gh_ips
+    try:
+        config["GOOGLE_HOME_MIN_GAP_MINUTES"] = float(
+            config.get("GOOGLE_HOME_MIN_GAP_MINUTES", 60.0)
+        )
+    except (TypeError, ValueError):
+        config["GOOGLE_HOME_MIN_GAP_MINUTES"] = 60.0
+    try:
+        config["GOOGLE_HOME_VOLUME"] = max(
+            0.0, min(1.0, float(config.get("GOOGLE_HOME_VOLUME", 0.6)))
+        )
+    except (TypeError, ValueError):
+        config["GOOGLE_HOME_VOLUME"] = 0.6
+    try:
+        config["GOOGLE_HOME_CAST_TIMEOUT_S"] = float(
+            config.get("GOOGLE_HOME_CAST_TIMEOUT_S", 12.0)
+        )
+    except (TypeError, ValueError):
+        config["GOOGLE_HOME_CAST_TIMEOUT_S"] = 12.0
+    if not config.get("GOOGLE_HOME_LANGUAGE"):
+        config["GOOGLE_HOME_LANGUAGE"] = "en-AU"
+
     return config
 
 
@@ -384,6 +453,9 @@ def read_cache():
         # Climate & Weather state extensions (Stages 2..4)
         "airtouch_state": {},
         "airtouch_last_dispatched": {},
+        "airtouch_last_dispatch_time": None,
+        "airtouch_expectations_confirmed": True,
+        "airtouch_override_candidate": None,
         "airtouch_manual_override_until": None,
         "airtouch_last_power_change_time": None,
         "airtouch_last_compressor_change_time": None,
@@ -396,6 +468,8 @@ def read_cache():
         "weather_state": {},
         "last_weather_check_time": None,
         "shadow_hvac_plan": {},
+        "google_home_last_broadcast_type": None,
+        "google_home_last_broadcast_time": None,
     }
     if not os.path.exists(CACHE_PATH):
         return defaults
@@ -826,6 +900,257 @@ def dispatch_airtouch_commands(
 
 
 # ============================================================================
+# GOOGLE HOME BROADCAST (DIRECT CAST TTS, FAULT-ISOLATED)
+# ============================================================================
+
+
+def get_google_home_speakers(config: Dict) -> List[str]:
+    """Returns configured Google/Nest speaker LAN IPs (identity lives in .env)."""
+    raw = config.get("GOOGLE_HOME_SPEAKER_IPS", [])
+    if isinstance(raw, str):
+        raw = [p.strip() for p in raw.replace(";", ",").split(",")]
+    speakers: List[str] = []
+    for part in raw or []:
+        ip = str(part).strip()
+        if ip and ip not in speakers:
+            speakers.append(ip)
+    # Back-compat single key.
+    single = str(config.get("GOOGLE_HOME_SPEAKER_IP", "") or "").strip()
+    if single and single not in speakers:
+        speakers.append(single)
+    return speakers
+
+
+def send_google_home_broadcast(config: Dict, message: str) -> bool:
+    """
+    Casts a TTS announcement to each configured Google Home speaker.
+    Fault-isolated: any import, network, or Cast failure is logged and
+    returns False so EV/HVAC orchestration is never interrupted.
+    Uses the public Google Translate TTS endpoint so the NAS does not need
+    to host audio files locally.
+    """
+    import urllib.parse
+
+    speakers = get_google_home_speakers(config)
+    if not speakers:
+        print(f"[{dt.now()}] [GOOGLE HOME] No speaker IPs configured, skipping broadcast.")
+        return False
+    if not message or not str(message).strip():
+        return False
+
+    try:
+        import pychromecast  # type: ignore
+    except Exception as e:
+        print(
+            f"[{dt.now()}] [GOOGLE HOME] pychromecast not available ({e}). "
+            f"Install with: pip install -r requirements.txt. Message not sent: {message}"
+        )
+        return False
+
+    lang = str(config.get("GOOGLE_HOME_LANGUAGE", "en-AU") or "en-AU")
+    try:
+        timeout_s = float(config.get("GOOGLE_HOME_CAST_TIMEOUT_S", 12.0))
+    except (TypeError, ValueError):
+        timeout_s = 12.0
+    try:
+        volume = max(0.0, min(1.0, float(config.get("GOOGLE_HOME_VOLUME", 0.6))))
+    except (TypeError, ValueError):
+        volume = 0.6
+
+    tts_url = (
+        "https://translate.google.com/translate_tts?ie=UTF-8&tl="
+        + urllib.parse.quote(lang)
+        + "&client=tw-ob&q="
+        + urllib.parse.quote(str(message).strip())
+    )
+
+    overall_ok = False
+    for ip in speakers:
+        try:
+            cast = pychromecast.Chromecast(ip, timeout=min(10.0, timeout_s))
+            cast.wait(timeout=min(10.0, timeout_s))
+            try:
+                cast.set_volume(volume)
+            except Exception:
+                pass
+            mc = cast.media_controller
+            mc.play_media(tts_url, "audio/mp3")
+            try:
+                mc.block_until_active(timeout=min(10.0, timeout_s))
+            except Exception:
+                pass
+            # Give the speaker a moment to start playback before disconnecting.
+            time.sleep(2.0)
+            try:
+                cast.socket_client.disconnect()
+            except Exception:
+                pass
+            print(f"[{dt.now()}] [GOOGLE HOME] Broadcast to {ip}: {message}")
+            overall_ok = True
+        except Exception as e:
+            print(f"[{dt.now()}] [GOOGLE HOME] WARNING: Cast to {ip} failed ({e})")
+            continue
+    return overall_ok
+
+
+def _parse_quiet_hhmm(value: str, default: str) -> int:
+    """Parses 'HH:MM' (24h) to minutes since midnight, falling back to default."""
+    for candidate in (value, default):
+        try:
+            parts = str(candidate or "").strip().split(":")
+            if len(parts) == 2:
+                h, m = int(parts[0]), int(parts[1])
+                if 0 <= h <= 23 and 0 <= m <= 59:
+                    return h * 60 + m
+            elif len(parts) == 1 and str(candidate).strip() != "":
+                h = int(parts[0])
+                if 0 <= h <= 23:
+                    return h * 60
+        except (TypeError, ValueError):
+            continue
+    h, m = [int(x) for x in default.split(":")]
+    return h * 60 + m
+
+
+def is_google_home_quiet_hours(now: dt, config: Dict) -> bool:
+    """True when `now` falls in the no-broadcast window (default 20:30-09:00).
+
+    Handles overnight wrap: start=20:30, end=09:00 means quiet if
+    now >= 20:30 OR now < 09:00. Set start==end to disable quiet hours.
+    """
+    start_mins = _parse_quiet_hhmm(str(config.get("GOOGLE_HOME_QUIET_START", "20:30")), "20:30")
+    end_mins = _parse_quiet_hhmm(str(config.get("GOOGLE_HOME_QUIET_END", "09:00")), "09:00")
+    if start_mins == end_mins:
+        return False
+    try:
+        now_mins = int(now.hour) * 60 + int(now.minute)
+    except Exception:
+        return False
+    if start_mins < end_mins:
+        return start_mins <= now_mins < end_mins
+    return now_mins >= start_mins or now_mins < end_mins
+
+
+def maybe_broadcast_google_home_transition(
+    now: dt,
+    live_ac_before: Dict,
+    hvac_plan: Dict,
+    airtouch_state: Dict,
+    weather_state: Optional[Dict],
+    cache: Dict,
+    config: Dict,
+) -> Optional[str]:
+    """
+    Decides whether a live compressor transition warrants a Google Home broadcast.
+    Returns the message sent (or None when no broadcast is due).
+
+    - AC ON (compressor starts COOL/HEAT/DRY): close-windows message.
+    - AC OFF -> FAN with outdoor < indoor max: open-windows message.
+    Transition-only with GOOGLE_HOME_MIN_GAP_MINUTES de-duplication.
+    Quiet hours (default 20:30-09:00) suppress all audio; transitions then
+    are silently skipped with no catch-up broadcast at 09:00.
+    Fault-isolated: never raises.
+    """
+    try:
+        if not _parse_bool(config.get("GOOGLE_HOME_ENABLED", False)):
+            return None
+        if config.get("MOCK_AIRTOUCH", False):
+            return None
+        if is_google_home_quiet_hours(now, config):
+            print(
+                f"[{now}] [GOOGLE HOME] Skipping broadcast in quiet hours "
+                f"({config.get('GOOGLE_HOME_QUIET_START', '20:30')}-"
+                f"{config.get('GOOGLE_HOME_QUIET_END', '09:00')})"
+            )
+            return None
+        speakers = get_google_home_speakers(config)
+        if not speakers:
+            return None
+
+        prev_compressor = compressor_is_running(live_ac_before or {})
+        target_on = hvac_plan.get("power") == "ON"
+        target_mode = str(hvac_plan.get("mode") or "").upper()
+        target_compressor = target_on and target_mode in ("COOL", "HEAT", "DRY")
+        target_fan = target_on and target_mode == "FAN"
+
+        message: Optional[str] = None
+        btype: Optional[str] = None
+        if target_compressor and not prev_compressor:
+            message = str(
+                config.get(
+                    "GOOGLE_HOME_AC_ON_MESSAGE",
+                    "Air conditioning has been turned on. Close all windows",
+                )
+            )
+            btype = "ac_on"
+        elif target_fan and prev_compressor:
+            # Open-windows only when outside air is actually cooler than inside.
+            try:
+                outdoor_c = (
+                    float(weather_state.get("outdoor_temp_c"))
+                    if weather_state and weather_state.get("outdoor_temp_c") is not None
+                    else None
+                )
+            except (TypeError, ValueError):
+                outdoor_c = None
+            try:
+                _, indoor_max, _, _ = get_zone_spread(
+                    (airtouch_state or {}).get("zones", {})
+                )
+                indoor_max_f = float(indoor_max) if indoor_max is not None else None
+            except (TypeError, ValueError):
+                indoor_max_f = None
+            if outdoor_c is None or indoor_max_f is None:
+                return None
+            if outdoor_c < indoor_max_f:
+                message = str(
+                    config.get(
+                        "GOOGLE_HOME_AC_OFF_FAN_MESSAGE",
+                        "Air conditioning has been turned off. Open windows",
+                    )
+                )
+                btype = "ac_off_fan"
+            else:
+                return None
+        else:
+            return None
+
+        if not message or not btype:
+            return None
+
+        try:
+            gap_mins = float(config.get("GOOGLE_HOME_MIN_GAP_MINUTES", 60.0))
+        except (TypeError, ValueError):
+            gap_mins = 60.0
+        last_type = cache.get("google_home_last_broadcast_type")
+        last_time_str = cache.get("google_home_last_broadcast_time")
+        if last_time_str and last_type == btype:
+            try:
+                last_dt = dt.fromisoformat(last_time_str).astimezone(now.tzinfo)
+                elapsed_mins = (now - last_dt).total_seconds() / 60.0
+                if elapsed_mins < gap_mins:
+                    print(
+                        f"[{now}] [GOOGLE HOME] Skipping duplicate '{btype}' "
+                        f"({elapsed_mins:.1f}/{gap_mins:.0f} mins elapsed)"
+                    )
+                    return None
+            except Exception:
+                pass
+
+        if send_google_home_broadcast(config, message):
+            cache["google_home_last_broadcast_type"] = btype
+            cache["google_home_last_broadcast_time"] = now.isoformat()
+            return message
+        # Record the attempt so an offline speaker does not spam every tick.
+        cache["google_home_last_broadcast_type"] = btype
+        cache["google_home_last_broadcast_time"] = now.isoformat()
+        return None
+    except Exception as e:
+        print(f"[{now}] [GOOGLE HOME] WARNING: broadcast decision failed ({e})")
+        return None
+
+
+# ============================================================================
 # WEATHER & FORECAST TELEMETRY (BOM / OPEN-METEO)
 # ============================================================================
 
@@ -884,6 +1209,8 @@ def get_weather_data(config: Dict, cache: Dict, now: dt, mock_weather: Optional[
             "cloud_cover_pct": float(os.getenv("MOCK_CLOUD_COVER_PCT", "15.0")),
             "forecast_max_c": float(os.getenv("MOCK_FORECAST_MAX_C", "24.0")),
             "forecast_min_c": float(os.getenv("MOCK_FORECAST_MIN_C", "14.0")),
+            "humidity_pct": float(os.getenv("MOCK_HUMIDITY_PCT", "55.0")),
+            "dew_point_c": float(os.getenv("MOCK_DEWPOINT_C", "12.5")),
         }
         cache["weather_state"] = mock_wx
         cache["last_weather_check_time"] = now.isoformat()
@@ -923,11 +1250,29 @@ def get_weather_data(config: Dict, cache: Dict, now: dt, mock_weather: Optional[
                 t_max = (obs_data.get("max_temp") or {}).get("value", outdoor_c)
             if t_min is None:
                 t_min = (obs_data.get("min_temp") or {}).get("value", outdoor_c)
+            try:
+                _hum = (
+                    float(obs_data.get("humidity"))
+                    if obs_data.get("humidity") is not None
+                    else None
+                )
+            except (TypeError, ValueError):
+                _hum = None
+            _dew = None
+            try:
+                _dew_raw = obs_data.get("dew_point") or obs_data.get("dewpoint")
+                if _dew_raw is not None:
+                    _dew = float(_dew_raw)
+            except (TypeError, ValueError):
+                _dew = None
+            if _dew is None and _hum is not None:
+                _dew = estimate_dew_point_c(outdoor_c, _hum)
             wx = {
                 "provider": "BOM",
                 "station": obs_data.get("station", {}).get("name", geohash),
                 "outdoor_temp_c": float(outdoor_c),
                 "humidity_pct": obs_data.get("humidity"),
+                "dew_point_c": _dew,
                 "forecast_max_c": float(t_max),
                 "forecast_min_c": float(t_min),
                 "short_text": today_fc.get("short_text") or today_fc.get("extended_text", ""),
@@ -942,7 +1287,7 @@ def get_weather_data(config: Dict, cache: Dict, now: dt, mock_weather: Optional[
     url = (
         f"https://api.open-meteo.com/v1/forecast"
         f"?latitude={lat}&longitude={lon}"
-        f"&current=temperature_2m,cloud_cover"
+        f"&current=temperature_2m,relative_humidity_2m,dew_point_2m,apparent_temperature,cloud_cover"
         f"&daily=temperature_2m_max,temperature_2m_min"
         f"&timezone={requests.utils.quote(tz_name)}&forecast_days=2"
     )
@@ -954,10 +1299,34 @@ def get_weather_data(config: Dict, cache: Dict, now: dt, mock_weather: Optional[
             daily = data.get("daily", {})
             max_list = daily.get("temperature_2m_max", [])
             min_list = daily.get("temperature_2m_min", [])
+            try:
+                _fb_rh = (
+                    float(curr.get("relative_humidity_2m"))
+                    if curr.get("relative_humidity_2m") is not None
+                    else None
+                )
+            except (TypeError, ValueError):
+                _fb_rh = None
+            try:
+                _fb_dew = (
+                    float(curr.get("dew_point_2m"))
+                    if curr.get("dew_point_2m") is not None
+                    else None
+                )
+            except (TypeError, ValueError):
+                _fb_dew = None
+            try:
+                _fb_out = float(curr.get("temperature_2m", 20.0))
+            except (TypeError, ValueError):
+                _fb_out = 20.0
+            if _fb_dew is None and _fb_rh is not None:
+                _fb_dew = estimate_dew_point_c(_fb_out, _fb_rh)
             wx = {
                 "provider": "Open-Meteo",
-                "outdoor_temp_c": float(curr.get("temperature_2m", 20.0)),
+                "outdoor_temp_c": _fb_out,
                 "cloud_cover_pct": float(curr.get("cloud_cover", 0.0)),
+                "humidity_pct": _fb_rh,
+                "dew_point_c": _fb_dew,
                 "forecast_max_c": float(max_list[0]) if max_list else 22.0,
                 "forecast_min_c": float(min_list[0]) if min_list else 14.0,
             }
@@ -1530,6 +1899,104 @@ def is_zone_effectively_occupied(z_meta: Dict, now: dt) -> bool:
     return is_zone_occupied(hours, now.hour)
 
 
+def estimate_dew_point_c(temp_c: float, rh_pct: float) -> Optional[float]:
+    """Magnus-formula dew point (°C) from dry-bulb temp and relative humidity."""
+    try:
+        t = float(temp_c)
+        rh = max(1.0, min(100.0, float(rh_pct)))
+    except (TypeError, ValueError):
+        return None
+    import math as _math
+
+    a, b = 17.625, 243.04
+    try:
+        gamma = _math.log(rh / 100.0) + (a * t) / (b + t)
+        return round((b * gamma) / (a - gamma), 1)
+    except (ValueError, ZeroDivisionError):
+        return None
+
+
+def get_weather_humidity(weather_state: Optional[Dict]) -> Tuple[Optional[float], Optional[float]]:
+    """Extracts (humidity_pct, dew_point_c) from weather_state, estimating dew when missing."""
+    if not weather_state:
+        return None, None
+    rh = None
+    for _k in ("humidity_pct", "relative_humidity_pct", "humidity", "relative_humidity_2m"):
+        try:
+            if weather_state.get(_k) is not None:
+                rh = float(weather_state.get(_k))
+                break
+        except (TypeError, ValueError):
+            continue
+    dew = None
+    for _k in ("dew_point_c", "dewpoint_c", "dew_point_2m"):
+        try:
+            if weather_state.get(_k) is not None:
+                dew = float(weather_state.get(_k))
+                break
+        except (TypeError, ValueError):
+            continue
+    if dew is None and rh is not None and weather_state.get("outdoor_temp_c") is not None:
+        try:
+            dew = estimate_dew_point_c(float(weather_state.get("outdoor_temp_c")), rh)
+        except (TypeError, ValueError):
+            dew = None
+    return rh, dew
+
+
+def is_humid_for_dry_mode(
+    weather_state: Optional[Dict], config: Dict
+) -> Tuple[bool, str]:
+    """
+    Muggy-but-mild gate for DRY mode: humid outdoor air (RH and/or dew point)
+    within a mild outdoor window. No indoor sensor exists (ITC is temp-only),
+    so outdoor humidity is the proxy. Returns (eligible, reason).
+    """
+    if not _parse_bool(config.get("DRY_ENABLED", True)):
+        return False, "DRY disabled (DRY_ENABLED=false)"
+    if not weather_state:
+        return False, "no weather state"
+    rh, dew = get_weather_humidity(weather_state)
+    if rh is None and dew is None:
+        return False, "no humidity/dew data"
+    try:
+        rh_need = float(config.get("DRY_OUTDOOR_RH_PCT", 70.0))
+    except (TypeError, ValueError):
+        rh_need = 70.0
+    try:
+        dew_need = float(config.get("DRY_DEWPOINT_C", 16.0))
+    except (TypeError, ValueError):
+        dew_need = 16.0
+    try:
+        od = (
+            float(weather_state.get("outdoor_temp_c"))
+            if weather_state.get("outdoor_temp_c") is not None
+            else None
+        )
+    except (TypeError, ValueError):
+        od = None
+    try:
+        od_min = float(config.get("DRY_OUTDOOR_MIN_C", 15.0))
+    except (TypeError, ValueError):
+        od_min = 15.0
+    try:
+        od_max = float(config.get("DRY_OUTDOOR_MAX_C", 26.0))
+    except (TypeError, ValueError):
+        od_max = 26.0
+    if od is None:
+        return False, "no outdoor temp"
+    if od < od_min or od > od_max:
+        return False, f"outdoor {od:.1f}C outside DRY window {od_min:.0f}-{od_max:.0f}C"
+    humid = (rh is not None and rh >= rh_need) or (dew is not None and dew >= dew_need)
+    if not humid:
+        _rh_s = f"{rh:.0f}%" if rh is not None else "n/a"
+        _dew_s = f"{dew:.1f}C" if dew is not None else "n/a"
+        return False, f"not humid (RH {_rh_s} < {rh_need:.0f}%, dew {_dew_s} < {dew_need:.1f}C)"
+    _rh_s = f"{rh:.0f}%" if rh is not None else "n/a"
+    _dew_s = f"{dew:.1f}C" if dew is not None else "n/a"
+    return True, f"humid (RH {_rh_s}, dew {_dew_s}, outdoor {od:.1f}C)"
+
+
 def detect_manual_airtouch_override(
     live_airtouch: Dict, cache: Dict, now: dt, config: Dict
 ) -> Tuple[bool, Optional[str]]:
@@ -1537,6 +2004,13 @@ def detect_manual_airtouch_override(
     Checks if a manual override is currently active or newly triggered by a human
     changing Master AC Power/Mode/Setpoint OR turning a Zone ON/OFF or changing a
     Zone's setpoint on the wall tablet / app.
+
+    False-positive guard: our own dispatch is assumed *unconfirmed* until live
+    telemetry is observed to match what we sent. A setpoint-only mismatch on the
+    first tick(s) after our dispatch means the console hasn't applied it yet
+    (or auto-coupled AC<->zone setpoints) — not a human. Power ON/OFF flips
+    still win immediately so we never fight a human who just turned a room off.
+    Setpoint changes require confirmation + grace + persistence across 2 ticks.
     """
     override_until_str = cache.get("airtouch_manual_override_until")
     if override_until_str:
@@ -1556,24 +2030,26 @@ def detect_manual_airtouch_override(
 
     live_ac = live_airtouch.get("ac", {})
     exp_ac = last_dispatched.get("ac", {})
-    mismatch_reasons = []
+
+    power_mismatches = []
+    setpoint_mismatches = []
 
     if exp_ac:
         if exp_ac.get("power") and live_ac.get("power") != exp_ac.get("power"):
-            mismatch_reasons.append(f"AC power {exp_ac.get('power')}->{live_ac.get('power')}")
+            power_mismatches.append(f"AC power {exp_ac.get('power')}->{live_ac.get('power')}")
         if (
             live_ac.get("power") == "ON"
             and exp_ac.get("mode")
             and live_ac.get("mode") != exp_ac.get("mode")
         ):
-            mismatch_reasons.append(f"AC mode {exp_ac.get('mode')}->{live_ac.get('mode')}")
+            power_mismatches.append(f"AC mode {exp_ac.get('mode')}->{live_ac.get('mode')}")
         if (
             live_ac.get("power") == "ON"
             and exp_ac.get("setpoint_c") is not None
             and live_ac.get("setpoint_c") is not None
             and abs(float(live_ac["setpoint_c"]) - float(exp_ac["setpoint_c"])) >= 0.9
         ):
-            mismatch_reasons.append(
+            setpoint_mismatches.append(
                 f"AC setpoint {exp_ac.get('setpoint_c')}->{live_ac.get('setpoint_c')}°C"
             )
 
@@ -1586,18 +2062,43 @@ def detect_manual_airtouch_override(
             continue
         z_name = live_z.get("name", f"Zone_{z_key}")
         if exp_z.get("power") and live_z.get("power") != exp_z.get("power"):
-            mismatch_reasons.append(f"{z_name} power {exp_z.get('power')}->{live_z.get('power')}")
+            power_mismatches.append(f"{z_name} power {exp_z.get('power')}->{live_z.get('power')}")
         if (
             live_z.get("power") == "ON"
             and exp_z.get("setpoint_c") is not None
             and live_z.get("setpoint_c") is not None
             and abs(float(live_z["setpoint_c"]) - float(exp_z["setpoint_c"])) >= 0.9
         ):
-            mismatch_reasons.append(
+            setpoint_mismatches.append(
                 f"{z_name} setpoint {exp_z.get('setpoint_c')}->{live_z.get('setpoint_c')}°C"
             )
+        # Fixed-damper zones (e.g. office trickle): a manual damper/mode change
+        # on the tablet/app also counts as a human override.
+        if (
+            live_z.get("power") == "ON"
+            and exp_z.get("damper_pct") is not None
+            and live_z.get("damper_open_pct") is not None
+        ):
+            try:
+                if live_z.get("control_mode") != exp_z.get("control_mode"):
+                    power_mismatches.append(
+                        f"{z_name} mode {exp_z.get('control_mode')}->{live_z.get('control_mode')}"
+                    )
+                elif abs(int(live_z["damper_open_pct"]) - int(exp_z["damper_pct"])) >= 10:
+                    setpoint_mismatches.append(
+                        f"{z_name} damper {exp_z.get('damper_pct')}->{live_z.get('damper_open_pct')}%"
+                    )
+            except (TypeError, ValueError):
+                pass
 
-    if mismatch_reasons:
+    if not power_mismatches and not setpoint_mismatches:
+        # Live matches expectations: dispatch confirmed, clear any candidate.
+        cache["airtouch_expectations_confirmed"] = True
+        cache["airtouch_override_candidate"] = None
+        return False, None
+
+    # Power/mode flips always win immediately (human turned something ON/OFF).
+    if power_mismatches:
         hold_mins = float(config.get("HVAC_MANUAL_OVERRIDE_MINUTES", 90))
         until_dt = now + datetime.timedelta(minutes=hold_mins)
         cache["airtouch_manual_override_until"] = until_dt.isoformat()
@@ -1608,29 +2109,133 @@ def detect_manual_airtouch_override(
             cache["hvac_solar_bank_cancelled_date"] = now.date().isoformat()
 
         cache["airtouch_last_dispatched"] = _snapshot_airtouch_expectations(live_airtouch)
+        cache["airtouch_expectations_confirmed"] = True
+        cache["airtouch_override_candidate"] = None
         reason = (
-            f"Detected manual tablet/app change ({', '.join(mismatch_reasons)}). "
+            f"Detected manual tablet/app change ({', '.join(power_mismatches + setpoint_mismatches)}). "
             f"Locking out automation for {hold_mins:.0f} mins."
         )
         print(f"[{now}] [MANUAL OVERRIDE] {reason}")
         return True, reason
 
+    # Setpoint-only mismatch: require dispatch confirmation + grace + persistence.
+    # 1) If our last dispatch was never confirmed, this is likely the console
+    #    not yet applying it (or AC<->zone auto-coupling), not a human.
+    if not cache.get("airtouch_expectations_confirmed", True):
+        print(
+            f"[{now}] [MANUAL OVERRIDE] Ignoring setpoint-only mismatch "
+            f"({', '.join(setpoint_mismatches)}): last dispatch not yet confirmed, "
+            f"treating as pending console apply, not human."
+        )
+        return False, None
+
+    # 1b) Console auto-coupling: AirTouch drives AC setpoint to the coldest zone
+    # demand. If AC is the only mismatch and its new value equals the min zone
+    # setpoint we expect/live, adopt it instead of locking out for 90m.
+    try:
+        _ac_only = (
+            len(setpoint_mismatches) == 1 and setpoint_mismatches[0].startswith("AC setpoint")
+            and live_ac.get("setpoint_c") is not None
+        )
+    except Exception:
+        _ac_only = False
+    if _ac_only:
+        try:
+            _live_ac_sp = float(live_ac.get("setpoint_c"))
+            _zone_sps = []
+            for _ek, _ez in (last_dispatched.get("zones", {}) or {}).items():
+                if _ez.get("setpoint_c") is not None:
+                    _zone_sps.append(float(_ez.get("setpoint_c")))
+            for _lk, _lz in (live_airtouch.get("zones", {}) or {}).items():
+                if _lz.get("setpoint_c") is not None:
+                    _zone_sps.append(float(_lz.get("setpoint_c")))
+            if _zone_sps and abs(_live_ac_sp - min(_zone_sps)) < 0.15:
+                print(
+                    f"[{now}] [MANUAL OVERRIDE] Adopting console AC auto-coupling "
+                    f"(AC={_live_ac_sp:.1f}C == min zone {min(_zone_sps):.1f}C), not human."
+                )
+                _adopt = _snapshot_airtouch_expectations(live_airtouch)
+                cache["airtouch_last_dispatched"] = _adopt
+                cache["airtouch_override_candidate"] = None
+                return False, None
+        except Exception:
+            pass
+
+    # 2) Grace window after our own dispatch: allow the console time to apply.
+    try:
+        confirm_mins = float(config.get("HVAC_DISPATCH_CONFIRM_MINUTES", 15))
+    except (TypeError, ValueError):
+        confirm_mins = 15.0
+    last_dispatch_str = cache.get("airtouch_last_dispatch_time")
+    if last_dispatch_str:
+        try:
+            last_dispatch_dt = dt.fromisoformat(last_dispatch_str).astimezone(now.tzinfo)
+            elapsed_mins = (now - last_dispatch_dt).total_seconds() / 60.0
+            if elapsed_mins < confirm_mins:
+                print(
+                    f"[{now}] [MANUAL OVERRIDE] Ignoring setpoint-only mismatch "
+                    f"({', '.join(setpoint_mismatches)}): {elapsed_mins:.1f}m after own dispatch "
+                    f"(grace {confirm_mins:.0f}m), not human."
+                )
+                return False, None
+        except Exception:
+            pass
+
+    # 3) Require the same setpoint mismatch to persist across 2 consecutive ticks.
+    cand = cache.get("airtouch_override_candidate") or {}
+    cand_key = "|".join(sorted(setpoint_mismatches))
+    if cand.get("key") == cand_key and cand.get("first_seen"):
+        hold_mins = float(config.get("HVAC_MANUAL_OVERRIDE_MINUTES", 90))
+        until_dt = now + datetime.timedelta(minutes=hold_mins)
+        cache["airtouch_manual_override_until"] = until_dt.isoformat()
+        if live_ac.get("power") == "OFF" and cache.get("hvac_active_tier") in (
+            "TIER3_PRECOOL",
+            "TIER3_PREHEAT",
+        ):
+            cache["hvac_solar_bank_cancelled_date"] = now.date().isoformat()
+
+        cache["airtouch_last_dispatched"] = _snapshot_airtouch_expectations(live_airtouch)
+        cache["airtouch_expectations_confirmed"] = True
+        cache["airtouch_override_candidate"] = None
+        reason = (
+            f"Detected manual tablet/app change ({', '.join(setpoint_mismatches)} persistent 2 ticks). "
+            f"Locking out automation for {hold_mins:.0f} mins."
+        )
+        print(f"[{now}] [MANUAL OVERRIDE] {reason}")
+        return True, reason
+
+    cache["airtouch_override_candidate"] = {"key": cand_key, "first_seen": now.isoformat()}
+    print(
+        f"[{now}] [MANUAL OVERRIDE] Setpoint mismatch seen once "
+        f"({', '.join(setpoint_mismatches)}), awaiting confirmation next tick."
+    )
     return False, None
 
 
 def _snapshot_airtouch_expectations(
-    live_airtouch: Dict, hvac_plan: Optional[Dict] = None
+    live_airtouch: Dict,
+    hvac_plan: Optional[Dict] = None,
+    ac_cmd: Optional[Dict] = None,
+    zone_cmds: Optional[List[Dict]] = None,
 ) -> Dict:
-    """Builds the expected AC + Zone state dictionary for manual override tracking."""
+    """Builds the expected AC + Zone state dictionary for manual override tracking.
+
+    When ac_cmd/zone_cmds (the delta actually sent) are provided, expectations are
+    merged from live + only what was sent — not the full hvac_plan. This avoids
+    expecting setpoints we never transmitted (e.g. AC 22.0 when only zones were
+    sent and the console auto-couples AC<->zone setpoints).
+    """
     live_ac = live_airtouch.get("ac", {})
     live_zones = live_airtouch.get("zones", {})
 
-    if hvac_plan is None:
+    if hvac_plan is None and ac_cmd is None and zone_cmds is None:
         zones_snap = {}
         for z_k, z_v in live_zones.items():
             zones_snap[str(z_k)] = {
                 "power": z_v.get("power"),
                 "setpoint_c": z_v.get("setpoint_c"),
+                "control_mode": z_v.get("control_mode"),
+                "damper_pct": z_v.get("damper_open_pct"),
             }
         return {
             "ac": {
@@ -1640,6 +2245,41 @@ def _snapshot_airtouch_expectations(
             },
             "zones": zones_snap,
         }
+
+    # Expectations from what was actually dispatched (preferred).
+    if ac_cmd is not None or zone_cmds is not None:
+        exp_ac = {
+            "power": ac_cmd.get("power", live_ac.get("power")) if ac_cmd else live_ac.get("power"),
+            "mode": ac_cmd.get("mode", live_ac.get("mode")) if ac_cmd else live_ac.get("mode"),
+            "setpoint_c": (
+                ac_cmd.get("setpoint_c", live_ac.get("setpoint_c")) if ac_cmd else live_ac.get("setpoint_c")
+            ),
+        }
+        sent_zones_by_idx = {
+            str(int(c["zone_index"])): c for c in (zone_cmds or [])
+        }
+        zones_snap = {}
+        for z_k, z_v in live_zones.items():
+            sent = sent_zones_by_idx.get(str(z_k), {})
+            zones_snap[str(z_k)] = {
+                "power": sent.get("power", z_v.get("power")),
+                "setpoint_c": (
+                    sent.get("setpoint_c")
+                    if sent.get("setpoint_c") is not None
+                    else z_v.get("setpoint_c")
+                ),
+                "control_mode": (
+                    sent.get("control_mode")
+                    if sent.get("control_mode") is not None
+                    else z_v.get("control_mode")
+                ),
+                "damper_pct": (
+                    sent.get("damper_pct")
+                    if sent.get("damper_pct") is not None
+                    else z_v.get("damper_open_pct")
+                ),
+            }
+        return {"ac": exp_ac, "zones": zones_snap}
 
     plan_zones_by_idx = {
         str(int(c["zone_index"])): c for c in hvac_plan.get("zone_commands", [])
@@ -1653,6 +2293,16 @@ def _snapshot_airtouch_expectations(
                 planned.get("setpoint_c")
                 if planned.get("setpoint_c") is not None
                 else z_v.get("setpoint_c")
+            ),
+            "control_mode": (
+                planned.get("control_mode")
+                if planned.get("control_mode") is not None
+                else z_v.get("control_mode")
+            ),
+            "damper_pct": (
+                planned.get("damper_pct")
+                if planned.get("damper_pct") is not None
+                else z_v.get("damper_open_pct")
             ),
         }
     return {
@@ -1752,7 +2402,8 @@ def can_change_compressor(
 def tier1_blocks_banking(tier1_active: bool, hvac_plan: Dict) -> bool:
     """
     Fan-only circulation never blocks solar thermal banking (Tier 3 may
-    supersede it); compressor-driven Tier 1 tiers (COOL/HEAT/NIGHT_PURGE) do.
+    supersede it); compressor-driven Tier 1 tiers (COOL/HEAT/DRY/NIGHT_PURGE) do.
+    DRY draws compressor power like COOL, so it holds the solar pool.
     """
     return bool(tier1_active) and hvac_plan.get("tier") != "TIER1_FAN_CIRCULATE"
 
@@ -1814,6 +2465,38 @@ def log_zone_snapshot(now: dt, airtouch_state: Dict, weather_state: Optional[Dic
         print("[{}] [ZONES] snapshot failed: {}".format(now, e))
 
 
+def get_fixed_damper_pct(z_meta: Dict, mode: str) -> Optional[int]:
+    """
+    Optional per-zone fixed-damper override for draught-sensitive rooms
+    (e.g. office desk directly under the vent, door shut).
+
+    Config (per zone in config.json -> ZONES):
+      "fixed_damper_pct": 35               # applies to COOL/DRY/HEAT/FAN
+      "fixed_damper_pct_cool": 30          # mode-specific overrides win
+      "fixed_damper_pct_heat": 50
+      "fixed_damper_pct_dry": 30
+      "fixed_damper_pct_fan": 40
+
+    Returns quantized-int 0..100, or None when the zone should stay in
+    AirTouch ITC TEMPERATURE mode. Keeps the AC running for the house while
+    giving this room a steady low trickle instead of full-blast then shut.
+    """
+    if not isinstance(z_meta, dict):
+        return None
+    try:
+        mode_key = "fixed_damper_pct_{}".format(str(mode or "").lower())
+    except Exception:
+        mode_key = ""
+    for _k in (mode_key, "fixed_damper_pct"):
+        if _k and z_meta.get(_k) is not None:
+            try:
+                _v = int(round(float(z_meta.get(_k))))
+            except (TypeError, ValueError):
+                continue
+            return max(0, min(100, _v))
+    return None
+
+
 def build_zone_plan_for_mode(
     mode: str,
     is_solar_banking: bool,
@@ -1822,7 +2505,8 @@ def build_zone_plan_for_mode(
     config: Dict,
 ) -> List[Dict]:
     """
-    Computes per-zone commands for COOL, HEAT, or FAN (Night Purge).
+    Computes per-zone commands for COOL, DRY, HEAT, or FAN (Night Purge).
+    DRY follows the COOL comfort target (dehumidify without over-cooling).
     Crucial Practical Design:
       - Never forces an active zone OFF if it has an ITC temperature sensor!
       - Instead, scheduled occupied zones get the active comfort target (e.g. 22.0°C day / 21.0°C night),
@@ -1879,7 +2563,7 @@ def build_zone_plan_for_mode(
                 target_temp = base_target if should_condition_full else (base_target - 1.0)
         else:
             should_condition_full = occupied or priority >= 0.9
-            if mode == "COOL":
+            if mode in ("COOL", "DRY"):
                 base_target = float(z_meta.get("comfort_cool_c", band["cool_target_c"]))
                 if z_idx in focused_hot and (occupied or currently_on):
                     try:
@@ -1900,7 +2584,8 @@ def build_zone_plan_for_mode(
         if mode == "FAN":
             # Night Purge: open occupied/priority zones (or any zone currently ON)
             if should_condition_full or currently_on:
-                pct = 100 if (priority >= 0.8 or occupied) else 60
+                _fixed_fan = get_fixed_damper_pct(z_meta, "FAN")
+                pct = _fixed_fan if _fixed_fan is not None else (100 if (priority >= 0.8 or occupied) else 60)
                 zone_cmds.append(
                     {
                         "zone_index": z_idx,
@@ -1911,6 +2596,21 @@ def build_zone_plan_for_mode(
                     }
                 )
         else:
+            _fixed = get_fixed_damper_pct(z_meta, mode)
+            if _fixed is not None and (should_condition_full or currently_on):
+                # Draught-sensitive room (e.g. office under vent): steady
+                # trickle in DAMPER_PCT even with an ITC sensor, so the AC
+                # stays on for the house without blasting or starving this room.
+                zone_cmds.append(
+                    {
+                        "zone_index": z_idx,
+                        "name": z_meta.get("name", f"Zone_{z_idx}"),
+                        "power": "ON",
+                        "control_mode": "DAMPER_PCT",
+                        "damper_pct": _fixed,
+                    }
+                )
+                continue
             has_sensor = z_live.get("has_itc_sensor", True)
             if has_sensor:
                 # Keep ITC zones in TEMPERATURE mode; only turn ON if occupied/banking or already ON
@@ -1976,6 +2676,68 @@ def build_zone_plan_for_mode(
                         break
 
     return zone_cmds
+
+
+def _maybe_dry_instead_of_cool(
+    now: dt,
+    max_temp_c: float,
+    min_temp_c: float,
+    max_zone_name: str,
+    cool_trigger: float,
+    cool_target: float,
+    heat_trigger: float,
+    weather_state: Optional[Dict],
+    cache: Dict,
+    config: Dict,
+    live_zones: Dict,
+    extra_note: str = "",
+) -> Optional[Dict]:
+    """
+    Muggy-but-mild substitution: when cooling just triggered but the room is
+    only slightly over the line in humid air (and no hot forecast demands
+    sensible COOL / pre-cool), run DRY at the comfort target instead of
+    over-cooling with COOL. Returns a TIER1_DEHUMIDIFY plan or None.
+    """
+    try:
+        over_c = float(config.get("DRY_OVER_TRIGGER_C", 1.5))
+    except (TypeError, ValueError):
+        over_c = 1.5
+    if max_temp_c >= (cool_trigger + over_c):
+        return None
+    if min_temp_c <= heat_trigger:
+        return None
+    try:
+        suppress_at = float(config.get("DRY_SUPPRESS_FORECAST_MAX_C", 30.0))
+    except (TypeError, ValueError):
+        suppress_at = 30.0
+    try:
+        fc_max = (
+            float(weather_state.get("forecast_max_c"))
+            if weather_state and weather_state.get("forecast_max_c") is not None
+            else None
+        )
+    except (TypeError, ValueError):
+        fc_max = None
+    if fc_max is not None and fc_max >= suppress_at:
+        return None
+    humid_ok, humid_reason = is_humid_for_dry_mode(weather_state, config)
+    if not humid_ok:
+        return None
+    zone_cmds = build_zone_plan_for_mode("DRY", False, now, live_zones, config)
+    return {
+        "tier": "TIER1_DEHUMIDIFY",
+        "power": "ON",
+        "mode": "DRY",
+        "fan_speed": "LOW",
+        "setpoint_c": cool_target,
+        "zone_commands": zone_cmds,
+        "draws_compressor_power": True,
+        "reason": (
+            f"Muggy but mild ({max_zone_name}={max_temp_c:.1f}C just over "
+            f"{cool_trigger:.1f}C, {humid_reason}) -> DRY to {cool_target:.1f}C "
+            f"instead of over-cooling{extra_note}"
+        ),
+    }
 
 
 def evaluate_tier1_immediate_comfort(
@@ -2169,6 +2931,18 @@ def evaluate_tier1_immediate_comfort(
                         ),
                     }
             if purge_breaker_note:
+                # Muggy-but-mild breakout: purge proved useless and the room is
+                # only just over the cooling line in humid air — dry instead
+                # of over-cooling with COOL.
+                _dry_plan = _maybe_dry_instead_of_cool(
+                    now, max_temp_c, min_temp_c, max_zone_name, cool_trigger,
+                    cool_target, heat_trigger, weather_state, cache, config,
+                    live_zones, f"[{purge_breaker_note}]",
+                )
+                if _dry_plan is not None:
+                    cache["hvac_purge_attempt_start"] = None
+                    cache["hvac_purge_attempt_start_temp_c"] = None
+                    return True, _dry_plan
                 zone_cmds = build_zone_plan_for_mode("COOL", False, now, live_zones, config)
                 try:
                     _f_hot, _f_max, _f_min, _f_spread = get_zone_spread(live_zones)
@@ -2200,6 +2974,15 @@ def evaluate_tier1_immediate_comfort(
         # clear stale attempt so the next eligible purge starts a fresh window.
         cache["hvac_purge_attempt_start"] = None
         cache["hvac_purge_attempt_start_temp_c"] = None
+        # Muggy-but-mild: just over the cooling line in humid air — DRY
+        # dehumidifies at the comfort target instead of COOL over-cooling.
+        _dry_plan = _maybe_dry_instead_of_cool(
+            now, max_temp_c, min_temp_c, max_zone_name, cool_trigger,
+            cool_target, heat_trigger, weather_state, cache, config,
+            live_zones, "",
+        )
+        if _dry_plan is not None:
+            return True, _dry_plan
         zone_cmds = build_zone_plan_for_mode("COOL", False, now, live_zones, config)
         try:
             _f_hot, _f_max, _f_min, _f_spread = get_zone_spread(live_zones)
@@ -2231,6 +3014,51 @@ def evaluate_tier1_immediate_comfort(
     # fresh prove window. Suspension is kept until expiry.
     cache["hvac_purge_attempt_start"] = None
     cache["hvac_purge_attempt_start_temp_c"] = None
+
+    # Muggy-but-mild dehumidify: rooms sit in the comfort band but the air
+    # is clammy (high RH/dew). FAN only stirs moist air (and is suppressed
+    # when outdoor is within ~1C of indoor), while COOL would over-cool.
+    # DRY outranks FAN/IDLE here; heating below still wins.
+    try:
+        _dry_min = float(config.get("DRY_INDOOR_MIN_C", 21.0))
+    except (TypeError, ValueError):
+        _dry_min = 21.0
+    try:
+        _dry_hyst = float(config.get("FAN_OFF_DIFFERENTIAL_C", 0.5))
+    except (TypeError, ValueError):
+        _dry_hyst = 0.5
+    _dry_hold_floor = _dry_min - _dry_hyst if active_tier == "TIER1_DEHUMIDIFY" else _dry_min
+    if min_temp_c > heat_trigger and max_temp_c >= _dry_hold_floor:
+        _humid_ok, _humid_reason = is_humid_for_dry_mode(weather_state, config)
+        if _humid_ok:
+            try:
+                _dry_suppress = float(config.get("DRY_SUPPRESS_FORECAST_MAX_C", 30.0))
+            except (TypeError, ValueError):
+                _dry_suppress = 30.0
+            try:
+                _dry_fc = (
+                    float(weather_state.get("forecast_max_c"))
+                    if weather_state and weather_state.get("forecast_max_c") is not None
+                    else None
+                )
+            except (TypeError, ValueError):
+                _dry_fc = None
+            if _dry_fc is None or _dry_fc < _dry_suppress:
+                zone_cmds = build_zone_plan_for_mode("DRY", False, now, live_zones, config)
+                return True, {
+                    "tier": "TIER1_DEHUMIDIFY",
+                    "power": "ON",
+                    "mode": "DRY",
+                    "fan_speed": "LOW",
+                    "setpoint_c": cool_target,
+                    "zone_commands": zone_cmds,
+                    "draws_compressor_power": True,
+                    "reason": (
+                        f"Muggy but mild ({max_zone_name}={max_temp_c:.1f}C in "
+                        f"{heat_trigger:.0f}-{cool_trigger:.0f}C band, {_humid_reason}) "
+                        f"-> DRY to {cool_target:.1f}C instead of fan"
+                    ),
+                }
 
     # Graduated fan-only circulation for the warm-but-not-hot band.
     # Compressor triggers above take precedence; this branch only runs when no
@@ -3309,7 +4137,7 @@ def _finalize_hvac_execution(
         # state in live telemetry on first contact; track transitions on dispatch.
         if cache.get("hvac_compressor_running") is None:
             cache["hvac_compressor_running"] = compressor_is_running(live_ac)
-        target_compressor = target_on and hvac_plan.get("mode") in ("COOL", "HEAT")
+        target_compressor = target_on and hvac_plan.get("mode") in ("COOL", "HEAT", "DRY")
         allowed, block_reason = can_change_compressor(
             target_compressor, bool(cache["hvac_compressor_running"]), cache, now, config
         )
@@ -3346,19 +4174,44 @@ def _finalize_hvac_execution(
         f"AC={ac_cmd}, Zones={len(zone_cmds)} zone(s)"
     )
     if ac_cmd or zone_cmds:
+        live_ac_before = dict(live_ac)
         if dispatch_airtouch_commands(
             config, ac_cmd, zone_cmds, dry_run_climate=flags["dry_run_climate"]
         ):
             if target_on != current_on:
                 cache["airtouch_last_power_change_time"] = now.isoformat()
-            target_compressor = target_on and hvac_plan.get("mode") in ("COOL", "HEAT")
+            target_compressor = target_on and hvac_plan.get("mode") in ("COOL", "HEAT", "DRY")
             if bool(cache.get("hvac_compressor_running")) != target_compressor:
                 cache["hvac_compressor_running"] = target_compressor
                 cache["airtouch_last_compressor_change_time"] = now.isoformat()
             cache["hvac_active_tier"] = hvac_plan.get("tier", "IDLE")
             cache["airtouch_last_dispatched"] = _snapshot_airtouch_expectations(
-                airtouch_state, hvac_plan
+                airtouch_state, hvac_plan, ac_cmd, zone_cmds
             )
+            cache["airtouch_last_dispatch_time"] = now.isoformat()
+            # Unconfirmed until live telemetry is observed to match what we sent.
+            # Power-only dispatches (ON/OFF) confirm quickly; setpoint dispatches
+            # need the console to apply + a matching poll.
+            if ac_cmd and not zone_cmds and set(ac_cmd.keys()) <= {"ac_index", "power"}:
+                cache["airtouch_expectations_confirmed"] = True
+            else:
+                cache["airtouch_expectations_confirmed"] = False
+            cache["airtouch_override_candidate"] = None
+            # Family-requested Google Home broadcast on live compressor
+            # transitions only (Stage 4, dispatch succeeded, fault-isolated).
+            if flags.get("control_climate"):
+                try:
+                    maybe_broadcast_google_home_transition(
+                        now,
+                        live_ac_before,
+                        hvac_plan,
+                        airtouch_state,
+                        cache.get("weather_state"),
+                        cache,
+                        config,
+                    )
+                except Exception as _gh_e:
+                    print(f"[{now}] [GOOGLE HOME] WARNING: {_gh_e}")
     else:
         cache["hvac_active_tier"] = hvac_plan.get("tier", "IDLE")
 
@@ -3372,7 +4225,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--check",
         choices=["all", "inverter", "fronius", "charger", "twc", "airtouch5", "airtouch", "bom", "weather",
-                 "presence_net", "presence", "deco", "network", "occupancy"],
+                 "presence_net", "presence", "deco", "network", "occupancy",
+                 "googlehome", "google_home", "google", "cast", "nest", "speaker"],
         help="Run read-only connectivity and data retrieval check for the specified service(s) and exit.",
     )
     parser.add_argument(
