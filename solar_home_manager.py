@@ -207,6 +207,8 @@ def load_config():
         "NIGHT_PURGE_PROVE_MINUTES": 20.0,
         "NIGHT_PURGE_REQUIRED_DROP_C": 0.3,
         "NIGHT_PURGE_COOLDOWN_MINUTES": 60.0,
+        "TIER1_FAN_CIRCULATE_ENABLED": True,
+        "TIER1_NIGHT_PURGE_ENABLED": True,
         "FAN_LOW_TEMP_C": 21.0,
         "FAN_MED_TEMP_C": 22.0,
         "FAN_HIGH_TEMP_C": 23.0,
@@ -2770,6 +2772,14 @@ def evaluate_tier1_immediate_comfort(
     active_tier = cache.get("hvac_active_tier", "IDLE")
     band = get_active_comfort_band(now, config)
 
+    # Ceiling-duct safe mode (interim): the indoor fan unit draws return air
+    # through ducting in the sun-heated roof cavity (Govee logged +16.8C over
+    # ambient on a mild 20.8C day). Until outside-air intake / duct insulation
+    # is fixed, FAN-only modes actively heat the house. These flags disable
+    # them: FAN_CIRCULATE -> IDLE/OFF, NIGHT_PURGE -> straight to COOL.
+    fan_enabled = _parse_bool(config.get("TIER1_FAN_CIRCULATE_ENABLED", True), True)
+    purge_enabled = _parse_bool(config.get("TIER1_NIGHT_PURGE_ENABLED", True), True)
+
     monitored_temps = []
     for z_key, z_meta in zones_cfg.items():
         z_live = live_zones.get(str(int(z_key)), {})
@@ -2851,8 +2861,11 @@ def evaluate_tier1_immediate_comfort(
         # The purge must prove a measured drop within PROVE_MINUTES or it is
         # suspended for COOLDOWN_MINUTES (compressor / Tier 3 runs instead),
         # then retried. This cycles: purge chance -> breakout -> retry.
+        # When TIER1_NIGHT_PURGE_ENABLED=False (duct-heat safe mode), skip the
+        # FAN purge entirely and fall through to compressor COOL below.
         if (
-            outdoor_c is not None
+            purge_enabled
+            and outdoor_c is not None
             and outdoor_c <= (max_temp_c - purge_delta)
             and outdoor_c >= purge_min_outdoor
             and max_temp_c < (cool_trigger + 1.5)
@@ -2970,7 +2983,7 @@ def evaluate_tier1_immediate_comfort(
                     ),
                 }
 
-        # Purge not taken (too hot for purge band, or outdoor delta not met):
+        # Purge not taken (disabled, too hot for purge band, or outdoor delta not met):
         # clear stale attempt so the next eligible purge starts a fresh window.
         cache["hvac_purge_attempt_start"] = None
         cache["hvac_purge_attempt_start_temp_c"] = None
@@ -3006,6 +3019,7 @@ def evaluate_tier1_immediate_comfort(
             "reason": (
                 f"Immediate cooling needed ({band['period']} band {heat_trigger:.0f}-{cool_trigger:.0f}°C{_cool_trigger_note}): "
                 f"{_cool_state} -> Target {cool_target:.1f}°C{_f_note}"
+                + ("" if purge_enabled else " [purge disabled: ceiling-duct safe mode]")
             ),
         }
 
@@ -3070,6 +3084,20 @@ def evaluate_tier1_immediate_comfort(
     # house while dumping free solar to the grid, so suppress circulation and
     # return IDLE — the caller then evaluates Tier 3 solar pre-cooling, which
     # uses the peak solar in the compressor instead.
+    # DUCT-HEAT SAFE MODE (interim): TIER1_FAN_CIRCULATE_ENABLED=False forces
+    # IDLE/OFF here regardless of temps — Govee proved the cavity runs ~+17C
+    # over ambient, so any FAN run pumps roof heat indoors.
+    if not fan_enabled:
+        return False, {
+            "tier": "IDLE",
+            "power": "OFF",
+            "reason": (
+                f"Fan circulation disabled (ceiling-duct safe mode): "
+                f"{max_zone_name}={max_temp_c:.1f}°C in "
+                f"{heat_trigger:.0f}-{cool_trigger:.0f}°C band, AC held OFF; "
+                f"COOL/DRY still fire at triggers, Tier 3 may pre-cool on solar"
+            ),
+        }
     _fan_outdoor_c = _od_now
     if _fan_outdoor_c is not None:
         _hot_suppress_at = float(config.get("FAN_HOT_SUPPRESS_OUTDOOR_C", 26.0))
