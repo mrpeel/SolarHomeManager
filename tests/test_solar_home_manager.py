@@ -1479,5 +1479,233 @@ class TestDryModeDehumidify(unittest.TestCase):
         )
 
 
+class TestManualOverrideAutoCoupling(unittest.TestCase):
+    """Override-detector regression tests from the 16 and 17 Dec logs.
+
+    Nobody touched the AirTouch on either day, yet:
+      * the console couples the master AC setpoint to the coldest zone, so our
+        own AC 22.0 request never "applied" and was re-sent every tick; and
+      * temperature-controlled zone dampers move on their own, and on 17 Dec at
+        15:55 that alone was counted as a manual change and locked HVAC
+        automation out for 90 minutes.
+
+    The detector must ignore both. The dispatch-confirmation, grace and 2-tick
+    guards stay in place: automation's own zone setpoints can take several
+    ticks to show up on the console (both days, 22:35-22:50) and must never
+    lock out either. Ticks go through the real _finalize_hvac_execution with a
+    fake console that applies whatever automation sends.
+    """
+
+    def setUp(self):
+        self.config = {
+            "HVAC_MANUAL_OVERRIDE_MINUTES": 90,
+            "HVAC_DISPATCH_CONFIRM_MINUTES": 15,
+            "HVAC_MIN_ON_MINUTES": 15,
+            "HVAC_MIN_OFF_MINUTES": 6,
+        }
+        self.flags = {"control_climate": True, "dry_run_climate": False}
+        self.tz = datetime.timezone(datetime.timedelta(hours=11))
+        self.start = dt(2026, 12, 17, 15, 20, tzinfo=self.tz)
+
+    def _zone(self, name, setpoint_c, damper=100, mode="TEMPERATURE", power="ON"):
+        return {"name": name, "power": power, "control_mode": mode, "setpoint_c": setpoint_c,
+                "damper_open_pct": damper, "temperature_c": 21.5, "has_itc_sensor": True}
+
+    def _live(self, ac_sp=21.0, power="ON", zones=None):
+        if zones is None:
+            zones = {"0": self._zone("Master Bed", 22.0)}
+        return {"ac": {"ac_index": 0, "power": power, "mode": "COOL", "fan_speed": "LOW",
+                       "setpoint_c": ac_sp}, "zones": zones}
+
+    def _console(self, live, zone_floor=None):
+        """Fake console: applies automation's commands and couples the AC
+        setpoint to the coldest ON zone. `zone_floor` makes it refuse zone
+        setpoints below that value (it reports the floor instead)."""
+        state = live
+        sent = []
+
+        def send(config, ac_cmd, zone_cmds, dry_run_climate=False):
+            sent.append((ac_cmd, zone_cmds))
+            if ac_cmd:
+                state["ac"].update({k: v for k, v in ac_cmd.items() if k != "ac_index"})
+            for zc in zone_cmds or []:
+                z = state["zones"][str(zc["zone_index"])]
+                if "power" in zc:
+                    z["power"] = zc["power"]
+                if zc.get("control_mode"):
+                    z["control_mode"] = zc["control_mode"]
+                if zc.get("setpoint_c") is not None:
+                    z["setpoint_c"] = float(zc["setpoint_c"])
+                    if zone_floor is not None:
+                        z["setpoint_c"] = max(z["setpoint_c"], zone_floor)
+                if zc.get("damper_pct") is not None:
+                    z["damper_open_pct"] = zc["damper_pct"]
+            if state["ac"]["power"] == "ON":
+                sps = [z["setpoint_c"] for z in state["zones"].values()
+                       if z["power"] == "ON" and z.get("setpoint_c") is not None]
+                if sps:
+                    state["ac"]["setpoint_c"] = min(sps)
+            return True
+
+        return state, send, sent
+
+    def _fresh_cache(self, live=None):
+        cache = {
+            "airtouch_last_dispatched": {}, "airtouch_last_dispatch_time": None,
+            "airtouch_expectations_confirmed": True, "airtouch_override_candidate": None,
+            "airtouch_manual_override_until": None, "hvac_active_tier": "TIER1_COMFORT_COOL",
+        }
+        if live is not None:
+            cache["airtouch_last_dispatched"] = solar_home_manager._snapshot_airtouch_expectations(live)
+        return cache
+
+    def _tick(self, cache, state, send, plan, now):
+        """One orchestrator tick, as in run_solar_loop: detect, then dispatch."""
+        with patch.object(solar_home_manager, "dispatch_airtouch_commands", side_effect=send):
+            with patch.object(solar_home_manager, "log_zone_snapshot"):
+                with patch.object(solar_home_manager, "maybe_broadcast_google_home_transition"):
+                    override, reason = solar_home_manager.detect_manual_airtouch_override(
+                        state, cache, now, self.config)
+                    hvac_plan = {"tier": "MANUAL_OVERRIDE", "power": state["ac"]["power"],
+                                 "reason": reason} if override else plan
+                    solar_home_manager._finalize_hvac_execution(
+                        now, state, hvac_plan, override, cache, self.config, self.flags)
+        return override, reason
+
+    def _at(self, minutes):
+        return self.start + datetime.timedelta(minutes=minutes)
+
+    def _focused_cool_plan(self):
+        # 16 Dec 12:50: AC target 22.0C, hot zone driven to 21.0C.
+        return {"tier": "TIER1_COMFORT_COOL", "power": "ON", "mode": "COOL", "fan_speed": "LOW",
+                "setpoint_c": 22.0,
+                "zone_commands": [{"zone_index": 0, "power": "ON", "control_mode": "TEMPERATURE",
+                                   "setpoint_c": 21.0}]}
+
+    def test_ac_auto_coupling_settles_without_lockout_or_resend(self):
+        state, send, sent = self._console(self._live(ac_sp=24.0, power="OFF"))
+        plan = self._focused_cool_plan()
+        cache = self._fresh_cache()
+        override, _ = self._tick(cache, state, send, plan, self._at(0))
+        self.assertFalse(override)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(cache["airtouch_last_dispatched"]["ac"]["setpoint_c"], 22.0)
+        for i in range(1, 7):
+            override, _ = self._tick(cache, state, send, plan, self._at(5 * i))
+            self.assertFalse(override, f"tick {i} must not lock out")
+            self.assertEqual(len(sent), 1, "AC setpoint must not be re-sent once coupled")
+            self.assertTrue(cache["airtouch_expectations_confirmed"])
+            self.assertIsNone(cache["airtouch_manual_override_until"])
+        # The console's coupled value has been adopted as the expectation.
+        self.assertEqual(cache["airtouch_last_dispatched"]["ac"]["setpoint_c"], 21.0)
+
+    def test_delta_skips_coupled_raise_but_sends_lower_or_uncoupled(self):
+        live = self._live(ac_sp=21.0, zones={"0": self._zone("Master Bed", 21.0)})
+        plan = self._focused_cool_plan()
+        # Coupled raise (plan 22 > live 21 == min zone 21): skip.
+        ac_cmd, zone_cmds = solar_home_manager.compute_airtouch_delta_commands(live, plan)
+        self.assertTrue(ac_cmd is None or "setpoint_c" not in ac_cmd)
+        self.assertEqual(zone_cmds, [])
+        # Lowering the AC setpoint is a real command: send it.
+        ac_cmd, _ = solar_home_manager.compute_airtouch_delta_commands(
+            live, dict(plan, setpoint_c=20.0))
+        self.assertEqual(ac_cmd.get("setpoint_c"), 20.0)
+        # Raise when live AC is NOT coupled to the min zone: send it.
+        live_uncoupled = self._live(ac_sp=21.0, zones={"0": self._zone("Master Bed", 24.0)})
+        ac_cmd, _ = solar_home_manager.compute_airtouch_delta_commands(
+            live_uncoupled, dict(plan, zone_commands=[
+                {"zone_index": 0, "power": "ON", "control_mode": "TEMPERATURE", "setpoint_c": 24.0}]))
+        self.assertEqual(ac_cmd.get("setpoint_c"), 22.0)
+
+    def test_damper_movement_alone_never_locks_out(self):
+        # 17 Dec 15:30-15:55: pre-cool turned the AC on and then sent nothing.
+        # The JK damper opened 25 -> 35 -> 45 -> 55 -> 55% by itself; past the
+        # 15-minute grace that was treated as a manual change.
+        state, send, sent = self._console(
+            self._live(ac_sp=21.0, power="OFF", zones={"0": self._zone("JK", 21.0, damper=25)}))
+        plan = {"tier": "TIER3_PRECOOL", "power": "ON", "mode": "COOL", "fan_speed": "MEDIUM",
+                "setpoint_c": 21.0,
+                "zone_commands": [{"zone_index": 0, "power": "ON", "control_mode": "TEMPERATURE",
+                                   "setpoint_c": 21.0}]}
+        cache = self._fresh_cache()
+        for i, damper in enumerate([25, 25, 35, 45, 55, 55, 55, 55, 15]):
+            state["zones"]["0"]["damper_open_pct"] = damper
+            override, _ = self._tick(cache, state, send, plan, self._at(10 * i))
+            self.assertFalse(override, f"JK damper at {damper}% must not lock out")
+            self.assertIsNone(cache["airtouch_manual_override_until"])
+        self.assertEqual(len(sent), 1, "only the initial AC power-on is dispatched")
+
+    def test_own_zone_setpoint_not_yet_applied_never_locks_out(self):
+        # 16 and 17 Dec 22:35-22:50: focused cooling asked for 19.0C and the
+        # console kept reporting 20.0C, four ticks running, while automation
+        # re-sent 19.0C each tick. That is our own dispatch, not a person.
+        live = self._live(ac_sp=20.0, zones={"0": self._zone("JK", 20.0, damper=80)})
+        state, send, sent = self._console(live, zone_floor=20.0)
+        cache = self._fresh_cache(live)
+        plan = {"tier": "TIER1_COMFORT_COOL", "power": "ON", "mode": "COOL", "fan_speed": "LOW",
+                "setpoint_c": 20.0,
+                "zone_commands": [{"zone_index": 0, "power": "ON", "control_mode": "TEMPERATURE",
+                                   "setpoint_c": 19.0}]}
+        for i in range(8):
+            override, _ = self._tick(cache, state, send, plan, self._at(5 * i))
+            self.assertFalse(override, f"tick {i} must not lock out")
+            self.assertIsNone(cache["airtouch_manual_override_until"])
+        self.assertEqual(len(sent), 8, "automation keeps re-sending its own 19.0C")
+        self.assertEqual(state["zones"]["0"]["setpoint_c"], 20.0)
+
+    def test_genuine_zone_setpoint_change_still_locks_out(self):
+        # A zone the plan does not command is changed on the tablet and stays
+        # changed: with no dispatch of our own in the way, the 2-tick
+        # persistence check still locks out (after any grace has passed).
+        live = self._live(ac_sp=21.0, zones={"0": self._zone("Master Bed", 21.0),
+                                             "1": self._zone("Living/Kitch", 22.0)})
+        state, send, sent = self._console(live)
+        cache = self._fresh_cache(live)
+        plan = {"tier": "TIER1_COMFORT_COOL", "power": "ON", "mode": "COOL", "fan_speed": "LOW",
+                "setpoint_c": 21.0,
+                "zone_commands": [{"zone_index": 0, "power": "ON", "control_mode": "TEMPERATURE",
+                                   "setpoint_c": 21.0}]}
+        state["zones"]["1"]["setpoint_c"] = 24.0
+        override, _ = self._tick(cache, state, send, plan, self._at(5))
+        self.assertFalse(override)  # first sighting: candidate only
+        override, reason = self._tick(cache, state, send, plan, self._at(10))
+        self.assertTrue(override, "a persistent change to a zone we do not command must lock out")
+        self.assertIn("Living/Kitch setpoint 22.0->24.0", reason)
+        self.assertEqual(sent, [])
+
+    def test_zone_power_change_locks_out_immediately(self):
+        # Guards only apply to setpoint-only mismatches: someone turning a
+        # room off is honoured on the same tick, even right after a dispatch.
+        live = self._live(ac_sp=21.0)
+        state, send, sent = self._console(live)
+        cache = self._fresh_cache(live)
+        cache["airtouch_expectations_confirmed"] = False
+        state["zones"]["0"]["power"] = "OFF"
+        override, reason = self._tick(cache, state, send, self._focused_cool_plan(), self._at(5))
+        self.assertTrue(override)
+        self.assertIn("Master Bed power ON->OFF", reason)
+
+    def test_temperature_mode_damper_modulation_is_not_override(self):
+        cache = self._fresh_cache(self._live(ac_sp=21.0, zones={
+            "0": self._zone("Master Bed", 21.0, damper=50)}))
+        cache["airtouch_last_dispatch_time"] = self._at(-60).isoformat()  # grace long expired
+        live = self._live(ac_sp=21.0, zones={"0": self._zone("Master Bed", 21.0, damper=100)})
+        for minutes in (0, 5):
+            override, _ = solar_home_manager.detect_manual_airtouch_override(
+                live, cache, self._at(minutes), self.config)
+            self.assertFalse(override)
+        self.assertIsNone(cache["airtouch_manual_override_until"])
+        self.assertIsNone(cache["airtouch_override_candidate"])
+
+    def test_fixed_damper_zone_change_still_flagged(self):
+        cache = self._fresh_cache(self._live(ac_sp=21.0, zones={
+            "0": self._zone("Master Bed", 21.0, damper=20, mode="DAMPER_PCT")}))
+        live = self._live(ac_sp=21.0, zones={
+            "0": self._zone("Master Bed", 21.0, damper=60, mode="DAMPER_PCT")})
+        override, _ = solar_home_manager.detect_manual_airtouch_override(live, cache, self._at(0), self.config)
+        self.assertFalse(override)  # candidate
+        override, _ = solar_home_manager.detect_manual_airtouch_override(live, cache, self._at(5), self.config)
+        self.assertTrue(override, "fixed-damper manual change must lock out")
+
 if __name__ == "__main__":
     unittest.main()

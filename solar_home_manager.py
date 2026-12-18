@@ -2013,6 +2013,9 @@ def detect_manual_airtouch_override(
     (or auto-coupled AC<->zone setpoints) — not a human. Power ON/OFF flips
     still win immediately so we never fight a human who just turned a room off.
     Setpoint changes require confirmation + grace + persistence across 2 ticks.
+    Damper movement on temperature-controlled zones is the console's own
+    modulation and is never counted as a mismatch; only zones we command in
+    fixed-damper (DAMPER_PCT) mode have a damper position worth comparing.
     """
     override_until_str = cache.get("airtouch_manual_override_until")
     if override_until_str:
@@ -2086,7 +2089,14 @@ def detect_manual_airtouch_override(
                     power_mismatches.append(
                         f"{z_name} mode {exp_z.get('control_mode')}->{live_z.get('control_mode')}"
                     )
-                elif abs(int(live_z["damper_open_pct"]) - int(exp_z["damper_pct"])) >= 10:
+                elif (
+                    exp_z.get("control_mode") == "DAMPER_PCT"
+                    and abs(int(live_z["damper_open_pct"]) - int(exp_z["damper_pct"])) >= 10
+                ):
+                    # Only fixed-damper (DAMPER_PCT) zones have a commanded
+                    # damper position. In TEMPERATURE mode the console modulates
+                    # dampers continuously, so a moving damper is normal, not a
+                    # human override.
                     setpoint_mismatches.append(
                         f"{z_name} damper {exp_z.get('damper_pct')}->{live_z.get('damper_open_pct')}%"
                     )
@@ -2120,20 +2130,14 @@ def detect_manual_airtouch_override(
         print(f"[{now}] [MANUAL OVERRIDE] {reason}")
         return True, reason
 
-    # Setpoint-only mismatch: require dispatch confirmation + grace + persistence.
-    # 1) If our last dispatch was never confirmed, this is likely the console
-    #    not yet applying it (or AC<->zone auto-coupling), not a human.
-    if not cache.get("airtouch_expectations_confirmed", True):
-        print(
-            f"[{now}] [MANUAL OVERRIDE] Ignoring setpoint-only mismatch "
-            f"({', '.join(setpoint_mismatches)}): last dispatch not yet confirmed, "
-            f"treating as pending console apply, not human."
-        )
-        return False, None
-
-    # 1b) Console auto-coupling: AirTouch drives AC setpoint to the coldest zone
-    # demand. If AC is the only mismatch and its new value equals the min zone
-    # setpoint we expect/live, adopt it instead of locking out for 90m.
+    # Console auto-coupling: AirTouch drives the master AC setpoint to the
+    # coldest ON zone demand. This is benign console behaviour, NOT a human,
+    # and it routinely appears *before* our own dispatch is "confirmed".
+    # Resolve it first — regardless of confirmation state — so the coupled
+    # value is adopted and the dispatch settles, instead of logging "pending
+    # console apply" and re-sending the AC setpoint every tick. Every other
+    # setpoint mismatch still goes through the confirmation + grace guards
+    # below, exactly as before.
     try:
         _ac_only = (
             len(setpoint_mismatches) == 1 and setpoint_mismatches[0].startswith("AC setpoint")
@@ -2156,12 +2160,24 @@ def detect_manual_airtouch_override(
                     f"[{now}] [MANUAL OVERRIDE] Adopting console AC auto-coupling "
                     f"(AC={_live_ac_sp:.1f}C == min zone {min(_zone_sps):.1f}C), not human."
                 )
-                _adopt = _snapshot_airtouch_expectations(live_airtouch)
-                cache["airtouch_last_dispatched"] = _adopt
+                cache["airtouch_last_dispatched"] = _snapshot_airtouch_expectations(live_airtouch)
+                cache["airtouch_expectations_confirmed"] = True
                 cache["airtouch_override_candidate"] = None
                 return False, None
         except Exception:
             pass
+
+    # Setpoint-only mismatch: require dispatch confirmation + grace + persistence.
+    # 1) If our last dispatch was never confirmed, this is likely the console
+    #    not yet applying it (e.g. a zone setpoint the console keeps
+    #    reporting differently for several ticks), not a human.
+    if not cache.get("airtouch_expectations_confirmed", True):
+        print(
+            f"[{now}] [MANUAL OVERRIDE] Ignoring setpoint-only mismatch "
+            f"({', '.join(setpoint_mismatches)}): last dispatch not yet confirmed, "
+            f"treating as pending console apply, not human."
+        )
+        return False, None
 
     # 2) Grace window after our own dispatch: allow the console time to apply.
     try:
@@ -3414,6 +3430,26 @@ def evaluate_tier3_solar_banking(
     return False, {"tier": "IDLE", "power": "OFF", "reason": "No solar thermal banking required"}
 
 
+def _min_on_zone_setpoint(live_airtouch: Dict, hvac_plan: Dict) -> Optional[float]:
+    """Min setpoint across ON zones (live + planned). AirTouch couples the
+    master AC setpoint to this coldest-zone demand; used to recognise benign
+    console auto-coupling so we don't fight it with a conflicting AC command."""
+    vals = []
+    for z in (live_airtouch.get("zones", {}) or {}).values():
+        if z.get("power") == "ON" and z.get("setpoint_c") is not None:
+            try:
+                vals.append(float(z["setpoint_c"]))
+            except (TypeError, ValueError):
+                pass
+    for zc in (hvac_plan.get("zone_commands", []) or []):
+        if zc.get("power", "ON") == "ON" and zc.get("setpoint_c") is not None:
+            try:
+                vals.append(float(zc["setpoint_c"]))
+            except (TypeError, ValueError):
+                pass
+    return min(vals) if vals else None
+
+
 def compute_airtouch_delta_commands(
     live_airtouch: Dict, hvac_plan: Dict
 ) -> Tuple[Optional[Dict], List[Dict]]:
@@ -3450,9 +3486,21 @@ def compute_airtouch_delta_commands(
         need_ac_cmd = True
     if hvac_plan.get("setpoint_c") is not None:
         cur_sp = live_ac.get("setpoint_c")
-        if cur_sp is None or abs(float(cur_sp) - float(hvac_plan["setpoint_c"])) >= 0.5:
-            ac_candidate["setpoint_c"] = float(hvac_plan["setpoint_c"])
-            need_ac_cmd = True
+        plan_sp = float(hvac_plan["setpoint_c"])
+        if cur_sp is None or abs(float(cur_sp) - plan_sp) >= 0.5:
+            # Console auto-coupling: AirTouch pulls the master AC setpoint down
+            # to the coldest ON zone. If we're trying to RAISE it above that
+            # coupled value, the console just re-couples it on the next poll —
+            # re-sending every tick is futile and keeps the dispatch permanently
+            # unconfirmed. Skip the raise; the zone targets drive cooling.
+            auto_coupled = False
+            if cur_sp is not None and plan_sp > float(cur_sp):
+                min_zone_sp = _min_on_zone_setpoint(live_airtouch, hvac_plan)
+                if min_zone_sp is not None and abs(float(cur_sp) - min_zone_sp) < 0.15:
+                    auto_coupled = True
+            if not auto_coupled:
+                ac_candidate["setpoint_c"] = plan_sp
+                need_ac_cmd = True
 
     if need_ac_cmd:
         ac_cmd = ac_candidate
